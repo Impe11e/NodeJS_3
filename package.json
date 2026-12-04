@@ -4,6 +4,9 @@
     "description": "Електронний журнал — навчальний бекенд-застосунок для обліку оцінок студентів",
     "main": "dist/server.js",
     "type": "module",
+    "engines": {
+        "node": ">=22.18"
+    },
     "scripts": {
         "start": "node dist/server.js",
         "dev": "node --watch --import tsx/esm src/server.ts",
