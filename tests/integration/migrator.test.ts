@@ -120,4 +120,32 @@ describe('раннер міграцій структури', () => {
         expect(await tableExists('applied_before')).toBe(true);
         expect(await tableExists('half_done')).toBe(false);
     });
+
+    test('застосовує в порядку номерів як чисел, чужий файл у папці ігнорується', async () => {
+        await writeMigration('10_c.sql', 'ALTER TABLE step_b ADD COLUMN note TEXT;');
+        await writeMigration('2_b.sql', 'CREATE TABLE step_b (a_id INT REFERENCES step_a(id));');
+        await writeMigration('1_a.sql', 'CREATE TABLE step_a (id INT PRIMARY KEY);');
+        await writeFile(path.join(migrationsDir, 'README.md'), 'not a migration');
+
+        const applied = await runMigrations(migrationsDir);
+
+        expect(applied).toEqual(['1_a.sql', '2_b.sql', '10_c.sql']);
+        expect((await schemaMigrations()).map((row) => row.version)).toEqual([
+            '10_c.sql',
+            '1_a.sql',
+            '2_b.sql',
+        ]);
+    });
+
+    test('дубль номера — migrate падає з помилкою, нічого не застосовано', async () => {
+        await writeMigration('001_a.sql', 'CREATE TABLE dup_a (id INT);');
+        await writeMigration('1_b.sql', 'CREATE TABLE dup_b (id INT);');
+        await writeMigration('002_other.sql', 'CREATE TABLE not_applied (id INT);');
+
+        await expect(runMigrations(migrationsDir)).rejects.toThrow('Duplicate migration number 1');
+
+        expect(await tableExists('dup_a')).toBe(false);
+        expect(await tableExists('dup_b')).toBe(false);
+        expect(await tableExists('not_applied')).toBe(false);
+    });
 });

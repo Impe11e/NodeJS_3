@@ -21,13 +21,24 @@ export interface MigrateOptions {
 
 async function listMigrations(migrationsDir: string): Promise<string[]> {
     const files = await readdir(migrationsDir);
-    return files
+    const migrations = files
         .flatMap((name) => {
             const match = MIGRATION_FILE_RE.exec(name);
             return match ? [{ name, order: Number(match[1]) }] : [];
         })
-        .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name))
-        .map(({ name }) => name);
+        .sort((a, b) => a.order - b.order);
+
+    for (let i = 1; i < migrations.length; i += 1) {
+        const previous = migrations[i - 1];
+        const current = migrations[i];
+        if (previous.order === current.order) {
+            throw new Error(
+                `Duplicate migration number ${current.order}: ${previous.name}, ${current.name}`
+            );
+        }
+    }
+
+    return migrations.map(({ name }) => name);
 }
 
 export async function migrate({
@@ -65,8 +76,9 @@ export async function migrate({
                 await client.query('COMMIT');
             } catch (error) {
                 await client.query('ROLLBACK');
-                const reason = error instanceof Error ? error.message : String(error);
-                throw new Error(`Migration ${name} failed: ${reason}`, { cause: error });
+                throw new Error(`Migration ${name} failed: ${(error as Error).message}`, {
+                    cause: error,
+                });
             }
 
             logger.info({ migration: name }, 'Migration applied');
