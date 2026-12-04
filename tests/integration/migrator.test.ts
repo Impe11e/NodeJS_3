@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Client } from 'pg';
-import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import {
     ALL_STEPS,
     BACKGROUND_STEPS,
@@ -248,6 +248,41 @@ describe('раннер міграцій', () => {
         expect(applied).toEqual(['schema/002_second.sql']);
         expect(backgroundDone).toBe(false);
         expect(await background).toEqual(['data/001_slow.sql']);
+    });
+
+    test('обрив з’єднання посеред фонової міграції — migrate відхиляється, процес живий, запису немає', async () => {
+        const uncaught = vi.fn();
+        process.on('uncaughtException', uncaught);
+        try {
+            await writeFile(
+                path.join(migrationsRoot, 'data', '001_slow.sql'),
+                'SELECT pg_sleep(5);'
+            );
+
+            const outcome = runMigrations(migrationsRoot, BACKGROUND_STEPS).then(
+                () => undefined,
+                (error: unknown) => error as Error
+            );
+            await waitUntilQueryRuns('SELECT pg_sleep(5);');
+            await queryRows(
+                `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                 WHERE datname = current_database() AND query = $1`,
+                ['SELECT pg_sleep(5);']
+            );
+
+            const error = await outcome;
+            expect(error?.message).toBe(
+                'Migration data/001_slow.sql failed: terminating connection due to administrator command'
+            );
+            expect((error?.cause as Error).message).toBe(
+                'terminating connection due to administrator command'
+            );
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            expect(uncaught).not.toHaveBeenCalled();
+            expect(await schemaMigrations()).toEqual([]);
+        } finally {
+            process.off('uncaughtException', uncaught);
+        }
     });
 });
 

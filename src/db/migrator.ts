@@ -66,14 +66,23 @@ async function listMigrations(migrationsRoot: string, step: MigrationStep) {
     }));
 }
 
-async function applyInTransaction(client: Client, version: string, text: string): Promise<void> {
+async function applyInTransaction(
+    client: Client,
+    version: string,
+    text: string,
+    logger: MigrationLogger
+): Promise<void> {
     try {
         await client.query('BEGIN');
         await client.query(text);
         await client.query('INSERT INTO schema_migrations (version) VALUES ($1)', [version]);
         await client.query('COMMIT');
     } catch (error) {
-        await client.query('ROLLBACK');
+        try {
+            await client.query('ROLLBACK');
+        } catch (rollbackError) {
+            logger.warn({ migration: version, err: rollbackError }, 'Rollback failed');
+        }
         throw error;
     }
 }
@@ -117,6 +126,9 @@ export async function migrate({
     }
 
     const client = new Client({ connectionString });
+    client.on('error', (error) => {
+        logger.warn({ err: error }, 'Migration connection error');
+    });
     await client.connect();
 
     try {
@@ -144,7 +156,7 @@ export async function migrate({
                     if (step === 'indexes') {
                         await applyIndex(client, version, text, logger);
                     } else {
-                        await applyInTransaction(client, version, text);
+                        await applyInTransaction(client, version, text, logger);
                     }
                 } catch (error) {
                     throw new Error(`Migration ${version} failed: ${(error as Error).message}`, {
