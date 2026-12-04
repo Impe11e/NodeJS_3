@@ -11,6 +11,12 @@ export const STARTUP_STEPS: MigrationStep[] = ['schema'];
 export const BACKGROUND_STEPS: MigrationStep[] = ['data', 'indexes'];
 export const ALL_STEPS: MigrationStep[] = [...STARTUP_STEPS, ...BACKGROUND_STEPS];
 
+const LOCK_KEYS: Record<MigrationStep, string> = {
+    schema: 'schema_migrations:schema',
+    data: 'schema_migrations:background',
+    indexes: 'schema_migrations:background',
+};
+
 const MIGRATION_FILE_RE = /^(\d+)_.+\.sql$/;
 const INDEX_MIGRATION_RE =
     /^\s*CREATE\s+INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS\s+(\w+)\s+ON\s+[^;]+;?\s*$/i;
@@ -114,38 +120,43 @@ export async function migrate({
     await client.connect();
 
     try {
-        await client.query("SELECT pg_advisory_lock(hashtext('schema_migrations'))");
-        await client.query(
-            `CREATE TABLE IF NOT EXISTS schema_migrations (
-                version TEXT PRIMARY KEY,
-                applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )`
-        );
-
-        const { rows } = await client.query<{ version: string }>(
-            'SELECT version FROM schema_migrations'
-        );
-        const alreadyApplied = new Set(rows.map((row) => row.version));
         const applied: string[] = [];
 
-        for (const { step, version, file } of plan) {
-            if (alreadyApplied.has(version)) continue;
+        for (const lockKey of new Set(steps.map((step) => LOCK_KEYS[step]))) {
+            await client.query('SELECT pg_advisory_lock(hashtext($1))', [lockKey]);
+            await client.query(
+                `CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version TEXT PRIMARY KEY,
+                    applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )`
+            );
 
-            const text = await readFile(file, 'utf8');
-            try {
-                if (step === 'indexes') {
-                    await applyIndex(client, version, text, logger);
-                } else {
-                    await applyInTransaction(client, version, text);
+            const { rows } = await client.query<{ version: string }>(
+                'SELECT version FROM schema_migrations'
+            );
+            const alreadyApplied = new Set(rows.map((row) => row.version));
+
+            for (const { step, version, file } of plan) {
+                if (LOCK_KEYS[step] !== lockKey || alreadyApplied.has(version)) continue;
+
+                const text = await readFile(file, 'utf8');
+                try {
+                    if (step === 'indexes') {
+                        await applyIndex(client, version, text, logger);
+                    } else {
+                        await applyInTransaction(client, version, text);
+                    }
+                } catch (error) {
+                    throw new Error(`Migration ${version} failed: ${(error as Error).message}`, {
+                        cause: error,
+                    });
                 }
-            } catch (error) {
-                throw new Error(`Migration ${version} failed: ${(error as Error).message}`, {
-                    cause: error,
-                });
+
+                logger.info({ migration: version }, 'Migration applied');
+                applied.push(version);
             }
 
-            logger.info({ migration: version }, 'Migration applied');
-            applied.push(version);
+            await client.query('SELECT pg_advisory_unlock(hashtext($1))', [lockKey]);
         }
 
         return applied;

@@ -6,6 +6,7 @@ import { Client } from 'pg';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import {
     ALL_STEPS,
+    BACKGROUND_STEPS,
     migrate,
     MIGRATIONS_DIR,
     STARTUP_STEPS,
@@ -185,4 +186,82 @@ describe('раннер міграцій', () => {
         expect(await tableExists('dup_b')).toBe(false);
         expect(await tableExists('not_applied')).toBe(false);
     });
+
+    test('невалідний індекс після невдалого CONCURRENTLY — migrate видаляє й створює наново', async () => {
+        await writeMigration(
+            '001_items.sql',
+            'CREATE TABLE items (code INT); INSERT INTO items VALUES (1), (1);'
+        );
+        await writeFile(
+            path.join(migrationsRoot, 'indexes', '001_items_code_idx.sql'),
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS items_code_idx ON items(code);'
+        );
+        await runMigrations(migrationsRoot, STARTUP_STEPS);
+        await expect(
+            queryRows('CREATE UNIQUE INDEX CONCURRENTLY items_code_idx ON items(code)')
+        ).rejects.toThrow();
+        const indexState = () =>
+            queryRows<{ valid: boolean; unique: boolean }>(
+                `SELECT indisvalid AS valid, indisunique AS unique
+                 FROM pg_index WHERE indexrelid = to_regclass('items_code_idx')`
+            );
+        expect(await indexState()).toEqual([{ valid: false, unique: true }]);
+
+        const applied = await runMigrations(migrationsRoot, BACKGROUND_STEPS);
+
+        expect(applied).toEqual(['indexes/001_items_code_idx.sql']);
+        expect(await indexState()).toEqual([{ valid: true, unique: false }]);
+    });
+
+    test('файл індексу неправильного формату — migrate падає, індексу й запису немає', async () => {
+        await writeMigration('001_items.sql', 'CREATE TABLE items (code INT);');
+        await writeFile(
+            path.join(migrationsRoot, 'indexes', '001_items_code_idx.sql'),
+            'CREATE INDEX IF NOT EXISTS items_code_idx ON items(code);'
+        );
+
+        await expect(runMigrations(migrationsRoot, ALL_STEPS)).rejects.toThrow(
+            'exactly one CREATE INDEX CONCURRENTLY IF NOT EXISTS'
+        );
+
+        expect(await tableExists('items_code_idx')).toBe(false);
+        expect((await schemaMigrations()).map((row) => row.version)).toEqual([
+            'schema/001_items.sql',
+        ]);
+    });
+
+    test('поки тримається фоновий lock, migrate(schema) не чекає на нього', async () => {
+        await writeMigration('001_first.sql', 'CREATE TABLE first_table (id INT);');
+        await runMigrations(migrationsRoot, STARTUP_STEPS);
+        await writeFile(path.join(migrationsRoot, 'data', '001_slow.sql'), 'SELECT pg_sleep(2);');
+
+        let backgroundDone = false;
+        const background = runMigrations(migrationsRoot, BACKGROUND_STEPS).then((applied) => {
+            backgroundDone = true;
+            return applied;
+        });
+        await waitUntilQueryRuns('SELECT pg_sleep(2);');
+        await writeMigration('002_second.sql', 'CREATE TABLE second_table (id INT);');
+
+        const applied = await runMigrations(migrationsRoot, STARTUP_STEPS);
+
+        expect(applied).toEqual(['schema/002_second.sql']);
+        expect(backgroundDone).toBe(false);
+        expect(await background).toEqual(['data/001_slow.sql']);
+    });
 });
+
+async function waitUntilQueryRuns(text: string): Promise<void> {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+        const rows = await queryRows<{ running: boolean }>(
+            `SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database() AND state = 'active' AND query = $1
+             ) AS running`,
+            [text]
+        );
+        if (rows[0].running) return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error(`Query did not start: ${text}`);
+}
