@@ -181,6 +181,13 @@ describe('E2E: вчитель відкриває заняття, ставить 
         expect(version.body).toEqual({ sha: expectedSha });
     });
 
+    test('/health контейнера повертає 200', async () => {
+        const health = await call<{ status: string }>('GET', '/health');
+
+        expect(health.status).toBe(200);
+        expect(health.body).toEqual({ status: 'ok' });
+    });
+
     test('seed не виконується під час старту: студент із seed.sql невідомий — 401', () => {
         expect(seedStudentStatusAfterStart).toBe(401);
     });
