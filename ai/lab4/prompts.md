@@ -445,6 +445,7 @@ _2026-12-05T11:47:14.072Z_
 4. standards/definition_of_done.md - виправ посилання на спеку
 
 5. standards/checks.md - додай рівень CI (GitHub Actions, commitlint, обов'язкові перевірки checks / tests / commits)
+ADR-0008 Власний раннер міграцій: кроки schema / data / indexes, schema_migrations, advisory lock; індекси через CREATE
 ```
 
 ---
