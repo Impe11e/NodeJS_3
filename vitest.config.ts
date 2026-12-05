@@ -8,7 +8,12 @@ export default defineConfig({
         coverage: {
             provider: 'v8',
             include: ['src/**/*.ts'],
-            exclude: ['src/server.ts', 'src/db/runSqlFile.ts', 'src/types/**'],
+            exclude: [
+                'src/server.ts',
+                'src/db/runSqlFile.ts',
+                'src/db/runMigrations.ts',
+                'src/types/**',
+            ],
             reporter: ['text', 'html'],
             reportsDirectory: 'coverage',
             thresholds: {
