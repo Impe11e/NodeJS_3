@@ -58,9 +58,13 @@ async function call<T>(
     return { status: response.status, body: (await response.json()) as T };
 }
 
+const SEED_STUDENT_ID = '00000000-0000-0000-0000-000000000002';
+
 let world: World;
+let seedStudentStatusAfterStart: number;
 
 beforeAll(async () => {
+    seedStudentStatusAfterStart = (await call('GET', '/grades/average', SEED_STUDENT_ID)).status;
     await resetDatabase();
     world = await createWorld();
 });
@@ -175,5 +179,16 @@ describe('E2E: вчитель відкриває заняття, ставить 
 
         expect(version.status).toBe(200);
         expect(version.body).toEqual({ sha: expectedSha });
+    });
+
+    test('/health контейнера повертає 200', async () => {
+        const health = await call<{ status: string }>('GET', '/health');
+
+        expect(health.status).toBe(200);
+        expect(health.body).toEqual({ status: 'ok' });
+    });
+
+    test('seed не виконується під час старту: студент із seed.sql невідомий — 401', () => {
+        expect(seedStudentStatusAfterStart).toBe(401);
     });
 });
