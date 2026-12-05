@@ -59,3 +59,52 @@ jobs:
                   BASE_SHA: ${{ github.event.pull_request.base.sha }}
                   HEAD_SHA: ${{ github.event.pull_request.head.sha }}
               run: npx commitlint --from "$BASE_SHA" --to "$HEAD_SHA" --verbose
+
+    deploy:
+        name: deploy
+        needs: [checks, tests]
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        runs-on: ubuntu-latest
+        environment:
+            name: staging
+            url: ${{ vars.STAGING_URL }}
+        permissions:
+            contents: read
+            packages: write
+        concurrency:
+            group: deploy-staging
+            cancel-in-progress: false
+        env:
+            IMAGE: ghcr.io/impe11e/nodejs_3:${{ github.sha }}
+        steps:
+            - uses: actions/checkout@v7
+            - name: login to ghcr
+              env:
+                  GHCR_USER: ${{ github.actor }}
+                  GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+              run: echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+            - name: build image
+              env:
+                  GIT_COMMIT_SHA: ${{ github.sha }}
+              run: docker build --platform linux/amd64 --build-arg GIT_COMMIT_SHA="$GIT_COMMIT_SHA" -t "$IMAGE" .
+            - name: push image
+              run: docker push "$IMAGE"
+            - name: trigger deploy hook
+              env:
+                  DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+              run: |
+                  IMG_URL=$(jq -rn --arg image "$IMAGE" '$image | @uri')
+                  curl -fsS -o /dev/null "${DEPLOY_HOOK_URL}&imgURL=${IMG_URL}"
+            - name: wait for staging
+              timeout-minutes: 17
+              env:
+                  STAGING_URL: ${{ vars.STAGING_URL }}
+                  EXPECTED_SHA: ${{ github.sha }}
+              run: |
+                  until [ "$(curl -sS -m 90 "$STAGING_URL/version" | jq -r '.sha' 2>/dev/null)" = "$EXPECTED_SHA" ]; do
+                      echo "waiting for $EXPECTED_SHA"
+                      sleep 15
+                  done
+                  status=$(curl -sS -m 60 -o /dev/null -w '%{http_code}' "$STAGING_URL/health")
+                  echo "/health: $status"
+                  [ "$status" = "200" ]
