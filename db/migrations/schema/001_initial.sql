@@ -42,6 +42,3 @@ CREATE TABLE IF NOT EXISTS grades (
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
     UNIQUE (student_id, lesson_id)
 );
-
-CREATE INDEX IF NOT EXISTS lessons_subject_id_idx ON lessons(subject_id);
-CREATE INDEX IF NOT EXISTS grades_student_id_idx ON grades(student_id);

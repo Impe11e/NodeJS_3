@@ -1,4 +1,4 @@
-.PHONY: check test mutation lint format-check build smoke-test clean install proxy-up proxy-down up down logs db-port url
+.PHONY: check test mutation lint format-check build typecheck-tests smoke-test clean install proxy-up proxy-down up down logs db-port url
 
 BRANCH := $(shell git rev-parse --abbrev-ref HEAD)
 SLUG := $(shell echo '$(BRANCH)' | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$$//' | cut -c1-40)
@@ -7,7 +7,7 @@ export APP_HOST := $(SLUG).node3.localhost
 export GIT_COMMIT_SHA := $(shell git rev-parse HEAD)
 
 # Запуск усіх перевірок якості коду та тестів
-check: install format-check lint build test
+check: install format-check lint build typecheck-tests test
 
 # Запуск автотестів
 test:
@@ -28,6 +28,9 @@ lint:
 # Симуляція збірки (перевірка синтаксису)
 build:
 	npm run build
+
+typecheck-tests:
+	npm run typecheck:tests
 
 # Smoke-тест для перевірки базової працездатності
 smoke-test:

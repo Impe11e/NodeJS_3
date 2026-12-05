@@ -6,6 +6,7 @@ import gradesRoutes from './routes/grades.routes.js';
 import lessonsRoutes from './routes/lessons.routes.js';
 import { globalErrorHandler } from './middleware/globalErrorHandler.js';
 import { runWithLogger, setBaseLogger } from './logger/requestContext.js';
+import { healthService } from './services/health.service.js';
 
 const REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -47,6 +48,11 @@ export function buildApp(opts = {}) {
 
     app.get('/version', async () => {
         return { sha: getCommitSha() };
+    });
+
+    app.get('/health', { logLevel: 'warn' }, async () => {
+        await healthService.check();
+        return { status: 'ok' };
     });
 
     app.register(gradesRoutes);
