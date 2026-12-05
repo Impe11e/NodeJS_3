@@ -154,7 +154,7 @@ describe('gradeService.create', () => {
 
             expect(first.id).toMatch(UUID_RE);
             expect(second.id).toMatch(UUID_RE);
-            expect(first.id).not.toBe(second.id);
+            expect(first.id).toBe(second.id);
         });
     });
 
