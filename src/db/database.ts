@@ -143,6 +143,22 @@ export async function query<T extends QueryResultRow>(statement: SqlQuery): Prom
     return result;
 }
 
+export async function ping(timeoutMs: number): Promise<void> {
+    const attempt = getPool().query('SELECT 1');
+    attempt.catch(() => undefined);
+
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new DatabaseUnavailableError()), timeoutMs);
+    });
+
+    try {
+        await Promise.race([attempt, timeout]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 export async function withTransaction<T>(
     operation: (client: PoolClient) => Promise<T>
 ): Promise<T> {

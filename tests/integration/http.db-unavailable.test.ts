@@ -1,6 +1,6 @@
 import { createServer, type Server, type Socket } from 'node:net';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, beforeEach, describe, test } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest';
 import { closeDatabase, initDatabase } from '../../src/db/database.js';
 import { expectDatabaseUnchanged } from '../helpers/db.js';
 import { createWorld, type World } from '../helpers/factory.js';
@@ -55,6 +55,10 @@ function endpoints(w: World) {
                 headers: asUser(w.student.id),
             },
         },
+        {
+            name: 'GET /health',
+            options: { method: 'GET' as const, url: '/health' },
+        },
     ];
 }
 
@@ -63,6 +67,7 @@ const endpointNames = [
     'GET /lessons/:lessonId',
     'GET /grades',
     'GET /grades/average',
+    'GET /health',
 ];
 
 async function listen(server: Server): Promise<number> {
@@ -116,5 +121,33 @@ describe('БД не відповідає (таймаут з’єднання) �
         const response = await expectDatabaseUnchanged(() => request(endpoint.options));
 
         expectError(response, 503);
+    });
+});
+
+describe('БД зависла — /health одразу 503, без повторних спроб', () => {
+    const sockets = new Set<Socket>();
+    const server = createServer((socket) => {
+        sockets.add(socket);
+        socket.on('close', () => sockets.delete(socket));
+    });
+
+    beforeAll(async () => {
+        const port = await listen(server);
+        await closeDatabase();
+        initDatabase(config(port, 10000), { error: () => undefined });
+    });
+
+    afterAll(async () => {
+        for (const socket of sockets) socket.destroy();
+        await close(server);
+    });
+
+    test('GET /health — 503 приблизно за 2 с, а не після тайм-ауту з’єднання', async () => {
+        const startedAt = performance.now();
+
+        const response = await request({ method: 'GET', url: '/health' });
+
+        expectError(response, 503);
+        expect(performance.now() - startedAt).toBeLessThan(3000);
     });
 });

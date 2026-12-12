@@ -4,6 +4,9 @@
     "description": "Електронний журнал — навчальний бекенд-застосунок для обліку оцінок студентів",
     "main": "dist/server.js",
     "type": "module",
+    "engines": {
+        "node": ">=22.18"
+    },
     "scripts": {
         "start": "node dist/server.js",
         "dev": "node --watch --import tsx/esm src/server.ts",
@@ -16,7 +19,7 @@
         "test:mutation": "stryker run",
         "typecheck:tests": "tsc -p tests/tsconfig.json",
         "build": "tsc",
-        "db:migrate": "node --import tsx/esm src/db/runSqlFile.ts db/migrations/001_initial.sql",
+        "db:migrate": "node --import tsx/esm src/db/runMigrations.ts",
         "db:seed": "node --import tsx/esm src/db/runSqlFile.ts db/seed.sql",
         "db:clear": "node --import tsx/esm src/db/runSqlFile.ts db/clear.sql",
         "lint": "eslint .",
@@ -43,6 +46,8 @@
         "pg": "^8.11.3"
     },
     "devDependencies": {
+        "@commitlint/cli": "21.3.0",
+        "@commitlint/config-conventional": "21.3.0",
         "@eslint/js": "^9.0.0",
         "@stryker-mutator/core": "10.1.1",
         "@stryker-mutator/vitest-runner": "10.1.1",

@@ -54,11 +54,9 @@ try {
         GIT_COMMIT_SHA: sha,
     };
 
-    const migration = run(
-        process.execPath,
-        ['--import', 'tsx/esm', 'src/db/runSqlFile.ts', 'db/migrations/001_initial.sql'],
-        { env }
-    );
+    const migration = run(process.execPath, ['--import', 'tsx/esm', 'src/db/runMigrations.ts'], {
+        env,
+    });
     if (migration !== 0) fail('Migration failed');
 
     status = 0;

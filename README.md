@@ -6,13 +6,17 @@
 
 ## Стек технологій
 
-- Node.js, Fastify, TypeScript
-- PostgreSQL (драйвер `pg`)
+- Node.js 22, Fastify, TypeScript
+- PostgreSQL (драйвер `pg`), власний раннер міграцій
+- Docker, Docker Compose
 - Traefik - reverse proxy, маршрутизація за hostname
 - Vitest — тести та покриття
+- Stryker — мутаційне тестування
 - ESLint — лінтер
 - Prettier — форматер
 - Husky + lint-staged — git hooks
+- GitHub Actions + commitlint — CI і перевірка conventional commits
+- GHCR, Render, Neon — образ, staging і база staging
 
 ---
 
@@ -40,8 +44,6 @@ cd NodeJS_3
 ```bash
 make up
 ```
-
-Команда піднімає спільний Traefik-проксі (порт 80), базу даних, застосовує міграцію й seed і запускає застосунок. Кожна git-гілка отримує власні контейнери, власну БД і власну адресу:
 
 ```text
 App: http://<гілка>.node3.localhost
@@ -87,6 +89,8 @@ npm run db:seed
 npm run dev
 ```
 
+`npm run db:migrate` застосовує всі кроки міграцій: структуру, дані й індекси. `npm run dev` і `npm start` теж мігрують самі: структуру до старту сервера, дані й індекси у фоні після нього. Тому `db:migrate` потрібен лише перед `db:seed` на порожній БД. Seed під час старту не виконується.
+
 ## Перевірка коду та запуск тестів
 
 ```bash
@@ -106,10 +110,50 @@ npm run typecheck:tests     # перевірка типів у тестах
 
 `test:integration`, `test:e2e` і `test:all` потребують Docker: [`scripts/run-tests.mjs`](./scripts/run-tests.mjs) піднімає оточення з [`docker-compose.test.yml`](./docker-compose.test.yml), запускає тести й завжди його прибирає. Звіт мутацій — [docs/mutation-report.md](./docs/mutation-report.md).
 
+## CI/CD і staging
+
+Staging: **https://nodejs-3-staging.onrender.com** (`GET /version` — SHA задеплоєного коміту, `GET /health` — готовність). Безкоштовний сервіс Render засинає без запитів, тож перший запит після паузи може тривати до хвилини.
+
+### CI
+
+Workflow [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) запускається на кожен PR у main і на push у main.
+
+### CD
+
+```text
+push у main → checks + tests → docker build (GIT_COMMIT_SHA = SHA коміту)
+  → push ghcr.io/impe11e/nodejs_3:<sha> → deploy hook Render з imgURL цього образу
+  → Render запускає контейнер: міграції структури → listen → /health = 200 → трафік на нову версію
+  → job чекає, поки /version поверне <sha>, і перевіряє /health = 200 (ліміт 17 хв)
+```
+
+- `DATABASE_URL` staging (пряме, не pooled посилання Neon з `sslmode=require`) зберігається лише в Render.
+- У GitHub, в оточенні `staging`: секрет `RENDER_DEPLOY_HOOK_URL` і змінна `STAGING_URL`.
+- Поки нова версія не пройшла `/health`, трафік іде на попередню.
+
+### Seed на staging
+
+Лише вручну, ніколи з CI:
+
+```bash
+DATABASE_URL='<посилання Neon>' npm run db:seed
+```
+
+### Відкат
+
+Повторно викликати deploy hook з образом попереднього коміту (тег — його SHA, значення `imgURL` URL-закодоване):
+
+```bash
+curl -fsS -o /dev/null "$RENDER_DEPLOY_HOOK_URL&imgURL=ghcr.io%2Fimpe11e%2Fnodejs_3%3A<sha>"
+```
+
 ## Структура репозиторію
 
 ```text
 node3/
+├── .github/
+│   └── workflows/
+│       └── ci.yml              # CI (checks, tests, commits) і CD на staging (deploy)
 ├── .husky/                     # Git-хуки (pre-commit, pre-push)
 ├── ai/                         # Матеріали та історія роботи з ШІ
 │   ├── lab1/
@@ -120,9 +164,14 @@ node3/
 │       └── prompts.md
 ├── db/                         # База даних: міграції та скрипти
 │   ├── migrations/
-│   │   └── 001_initial.sql     # Початкова міграція схеми БД
+│   │   ├── schema/             # Структура: у транзакції, до старту сервера
+│   │   │   └── 001_initial.sql
+│   │   ├── data/               # Оновлення даних: у фоні після старту
+│   │   └── indexes/            # Індекси CREATE INDEX CONCURRENTLY: у фоні після старту
+│   │       ├── 001_lessons_subject_id_idx.sql
+│   │       └── 002_grades_student_id_idx.sql
 │   ├── clear.sql               # Скрипт очищення таблиць
-│   └── seed.sql                # Початкові дані для заповнення (seed)
+│   └── seed.sql                # Початкові дані для заповнення (seed), лише вручну
 ├── docs/                       # Проєктна документація
 │   ├── adr/                    # Архітектурні рішення (Architectural Decision Records)
 │   │   ├── 0001-use-layered-architecture.md
@@ -131,7 +180,10 @@ node3/
 │   │   ├── 0004-use-eslint-prettier-husky.md
 │   │   ├── 0005-use-raw-sql-over-orm.md
 │   │   ├── 0006-use-vitest-over-jest.md
-│   │   └── 0007-use-docker-compose-for-test-environment.md
+│   │   ├── 0007-use-docker-compose-for-test-environment.md
+│   │   ├── 0008-migration-runner-and-steps.md
+│   │   ├── 0009-use-github-actions-for-ci.md
+│   │   └── 0010-staging-on-render-with-neon.md
 │   ├── diagrams/               # Архітектурні діаграми
 │   │   └── er/
 │   │       └── ER_Nodejs3.drawio.png
@@ -141,8 +193,10 @@ node3/
 │   └── run-tests.mjs           # Тестове оточення в Docker: БД, міграція, тести, застосунок для E2E, прибирання
 ├── src/                        # Вихідний код бекенду (TypeScript)
 │   ├── db/
-│   │   ├── database.ts         # Пул PostgreSQL: initDatabase, query, withTransaction, ретраї
-│   │   ├── runSqlFile.ts       # Утиліта для виконання SQL-файлів (db:migrate, db:seed)
+│   │   ├── database.ts         # Пул PostgreSQL: initDatabase, query, withTransaction, ретраї, ping
+│   │   ├── migrator.ts         # Раннер міграцій: schema_migrations, advisory lock, кроки schema / data / indexes
+│   │   ├── runMigrations.ts    # CLI усіх кроків міграцій (db:migrate)
+│   │   ├── runSqlFile.ts       # Утиліта для виконання SQL-файлів (db:seed, db:clear)
 │   │   └── sql.ts              # Tagged template sql`...` для параметризованих запитів
 │   ├── errors/
 │   │   └── appError.ts         # Кастомний клас бізнес-помилок з HTTP-статусами
@@ -153,6 +207,7 @@ node3/
 │   │   └── globalErrorHandler.ts   # Глобальний обробник помилок
 │   ├── repositories/           # Шар доступу до даних (SQL-запити)
 │   │   ├── grades.repository.ts
+│   │   ├── health.repository.ts
 │   │   ├── lessons.repository.ts
 │   │   ├── subjects.repository.ts
 │   │   └── users.repository.ts
@@ -164,6 +219,7 @@ node3/
 │   │   └── uuid.schema.ts      # Канонічний шаблон UUID для id у тілі, path і query
 │   ├── services/               # Бізнес-логіка та оркестрація
 │   │   ├── grades.service.ts
+│   │   ├── health.service.ts
 │   │   ├── lessons.service.ts
 │   │   ├── subjects.service.ts
 │   │   └── users.service.ts
@@ -173,7 +229,7 @@ node3/
 │   └── server.ts               # Точка входу (запуск HTTP-сервера)
 ├── tests/                      # Тести (Vitest), не входять у збірку dist
 │   ├── e2e/
-│   │   └── grading-flow.test.ts    # Сценарій через HTTP до контейнера застосунку, /version
+│   │   └── grading-flow.test.ts    # Сценарій через HTTP до контейнера застосунку, /version, /health
 │   ├── helpers/
 │   │   ├── db.ts               # Пул тестової БД, очищення, знімок таблиць, expectDatabaseUnchanged
 │   │   └── factory.ts          # Створення тестових даних (групи, користувачі, предмети, заняття, оцінки)
@@ -183,8 +239,10 @@ node3/
 │   │   ├── http.average.test.ts        # GET /grades/average
 │   │   ├── http.create-grade.test.ts   # POST /grades
 │   │   ├── http.db-unavailable.test.ts # 503 при недоступній БД
+│   │   ├── http.health.test.ts         # GET /health
 │   │   ├── http.list-grades.test.ts    # GET /grades
 │   │   ├── http.open-lesson.test.ts    # GET /lessons/:lessonId
+│   │   ├── migrator.test.ts            # Раннер міграцій: порядок, блокування, відкат, індекси
 │   │   ├── repositories.test.ts        # Репозиторії з реальним PostgreSQL
 │   │   └── setup.ts            # Підключення до БД і очищення перед кожним тестом
 │   ├── smoke/
@@ -204,12 +262,14 @@ node3/
 ├── .env.example                # Шаблон змінних середовища
 ├── .gitattributes              # Закінчення рядків LF для всіх текстових файлів
 ├── .gitignore                  # Ігноровані Git файли
+├── .nvmrc                      # Версія Node (22) для локальної розробки й CI
 ├── .prettierrc                 # Налаштування форматування Prettier
 ├── audit.md                    # Звіт з архітектурного аудиту
+├── commitlint.config.js        # Правила conventional commits для commitlint
 ├── docker-compose.proxy.yml    # Спільний Traefik-проксі для всіх гілок (порт 80)
 ├── docker-compose.test.yml     # Тестове оточення: db на tmpfs і app для E2E, без Traefik
-├── docker-compose.yml          # Оточення гілки: db, migrate, app
-├── Dockerfile                  # Двоетапна збірка образу застосунку
+├── docker-compose.yml          # Оточення гілки: db, migrate, seed, app
+├── Dockerfile                  # Двоетапна збірка образу застосунку, HEALTHCHECK на /health
 ├── eslint.config.js            # Конфігурація лінтера ESLint
 ├── Makefile                    # Команди автоматизації (`make check`, `make up`, тощо)
 ├── package-lock.json           # Фіксація версій пакетів npm
