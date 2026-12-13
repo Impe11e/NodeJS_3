@@ -1,0 +1,8 @@
+services:
+    app:
+        environment:
+            NODE_OPTIONS: --cpu-prof --cpu-prof-dir=/profiles --cpu-prof-name=${PROFILE_NAME:-profile}.cpuprofile --import=file:///profiler/preload.mjs
+            PROFILE_METRICS: /profiles/${PROFILE_NAME:-profile}.metrics.json
+        volumes:
+            - ./reports/load/profiles:/profiles
+            - ./load/profiler:/profiler:ro

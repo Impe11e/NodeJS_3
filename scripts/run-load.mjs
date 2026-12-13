@@ -1,5 +1,5 @@
 import { execFile, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -7,6 +7,8 @@ import { promisify } from 'node:util';
 const mode = process.argv[2] ?? 'run';
 const config = JSON.parse(readFileSync('load/load.config.json', 'utf8'));
 const compose = ['compose', '-p', 'node3-load', '-f', 'docker-compose.load.yml'];
+const profileCompose = [...compose, '-f', 'docker-compose.profile.yml'];
+const PROFILES_DIR = 'reports/load/profiles';
 const K6_CONTAINER = 'node3-load-k6';
 const ELAPSED_RE = /running \((?:(\d+)m)?(\d+(?:\.\d+)?)s\)/;
 const SUMMARY_RE = / rate=\d+\/s /;
@@ -39,8 +41,8 @@ function run(command, args) {
     return spawnSync(command, args, { stdio: 'inherit' }).status ?? 1;
 }
 
-function capture(command, args) {
-    const result = spawnSync(command, args, { encoding: 'utf8' });
+function capture(command, args, input) {
+    const result = spawnSync(command, args, { encoding: 'utf8', input });
     return result.status === 0 ? result.stdout.trim() : null;
 }
 
@@ -260,13 +262,18 @@ async function runK6({ scenario, rate, warmupSeconds, durationSeconds, out }) {
     }
     const status = await exited;
     const result = JSON.parse(readFileSync(path.join('reports/load', out), 'utf8'));
-    const measured = { ...result, k6ExitCode: status, resources: summarizeResources(samples) };
-    if (!tracksPostgres) return measured;
-    const pgAfter = pgSnapshot();
     const measureStart = new Date(
         (testStartedAt ?? Date.now()) + warmupSeconds * 1000
     ).toISOString();
     const measureEnd = new Date(Date.parse(measureStart) + durationSeconds * 1000).toISOString();
+    const measured = {
+        ...result,
+        k6ExitCode: status,
+        resources: summarizeResources(samples),
+        window: { measureStart, measureEnd },
+    };
+    if (!tracksPostgres) return measured;
+    const pgAfter = pgSnapshot();
     return {
         ...measured,
         postgres: {
@@ -568,8 +575,287 @@ async function runCalibration() {
     return true;
 }
 
+function largest(values) {
+    return values.length ? values.reduce((max, value) => (value > max ? value : max)) : null;
+}
+
+function percentile(values, p) {
+    if (values.length === 0) return null;
+    const sorted = [...values].sort((a, b) => a - b);
+    return sorted[Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1)];
+}
+
+function profileArea(callFrame) {
+    const { functionName, url } = callFrame;
+    if (functionName === '(idle)') return 'idle';
+    if (functionName === '(garbage collector)') return 'gc';
+    if (functionName === '(program)' || functionName === '(root)') return 'program';
+    if (url.includes('/node_modules/pg') || url.includes('/node_modules/postgres-')) return 'pg';
+    if (url.includes('/node_modules/pino') || url.includes('/node_modules/sonic-boom'))
+        return 'pino';
+    if (
+        url.includes('/node_modules/fastify') ||
+        url.includes('/node_modules/@fastify') ||
+        url.includes('/node_modules/find-my-way') ||
+        url.includes('/node_modules/avvio') ||
+        url.includes('/node_modules/fast-json-stringify') ||
+        url.includes('/node_modules/light-my-request')
+    ) {
+        return 'fastify';
+    }
+    if (url.includes('/node_modules/')) return 'deps';
+    if (url.includes('/app/dist/')) return 'app';
+    return 'node';
+}
+
+function analyzeCpuProfile(file, clock, window) {
+    const profile = JSON.parse(readFileSync(file, 'utf8'));
+    const nodes = new Map(profile.nodes.map((node) => [node.id, node]));
+    const offset = profile.startTime - clock.hrtimeMicrosAtStart;
+    const aligned = Math.abs(offset) < 60_000_000;
+    const from = Date.parse(window.measureStart);
+    const to = Date.parse(window.measureEnd);
+    const areas = {};
+    const functions = new Map();
+    let time = profile.startTime;
+    let total = 0;
+    for (let index = 0; index < profile.samples.length; index += 1) {
+        time += profile.timeDeltas[index];
+        const delta = profile.timeDeltas[index + 1] ?? 0;
+        const wall = clock.wallAtStart + (time - clock.hrtimeMicrosAtStart) / 1000;
+        if (aligned && (wall < from || wall > to)) continue;
+        const node = nodes.get(profile.samples[index]);
+        const area = profileArea(node.callFrame);
+        areas[area] = (areas[area] ?? 0) + delta;
+        total += delta;
+        if (area !== 'idle' && area !== 'program') {
+            const { functionName, url, lineNumber } = node.callFrame;
+            const key = `${functionName || '(anonymous)'} ${url.replace('file:///app/', '')}:${lineNumber + 1}`;
+            functions.set(key, (functions.get(key) ?? 0) + delta);
+        }
+    }
+    const share = (value) => (total ? (value / total) * 100 : 0);
+    return {
+        aligned,
+        totalMs: total / 1000,
+        areas: Object.fromEntries(Object.entries(areas).map(([key, value]) => [key, share(value)])),
+        top: [...functions.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 12)
+            .map(([name, value]) => ({ name, percent: share(value) })),
+    };
+}
+
+function analyzeMetrics(metrics, window) {
+    const from = Date.parse(window.measureStart);
+    const to = Date.parse(window.measureEnd);
+    const seconds = metrics.seconds.filter((second) => second.wall > from && second.wall <= to);
+    const waits = [];
+    const queued = [];
+    for (let index = 0; index < metrics.acquisitions.length; index += 3) {
+        const at = metrics.acquisitions[index];
+        if (at < from || at > to) continue;
+        waits.push(metrics.acquisitions[index + 1]);
+        queued.push(metrics.acquisitions[index + 2]);
+    }
+    const values = (key) => seconds.map((second) => second[key]);
+    return {
+        seconds: seconds.length,
+        eluMedian: seconds.length ? median(values('elu')) : null,
+        eluMax: seconds.length ? Math.max(...values('elu')) : null,
+        delayP99MedianMs: seconds.length ? median(values('delayP99Ms')) : null,
+        delayMaxMs: seconds.length ? Math.max(...values('delayMaxMs')) : null,
+        rssMaxMiB: seconds.length ? Math.max(...values('rssMiB')) : null,
+        heapMaxMiB: seconds.length ? Math.max(...values('heapUsedMiB')) : null,
+        poolTotalMax: seconds.length ? Math.max(...values('poolTotal')) : null,
+        poolQueueMax: seconds.length ? Math.max(...values('poolQueueMax')) : null,
+        acquisitions: waits.length,
+        waitP50Ms: percentile(waits, 50),
+        waitP95Ms: percentile(waits, 95),
+        waitP99Ms: percentile(waits, 99),
+        waitMaxMs: largest(waits),
+        waitedOver1Ms: waits.length
+            ? (waits.filter((wait) => wait > 1).length / waits.length) * 100
+            : null,
+        queuedAtCallP95: percentile(queued, 95),
+        queuedAtCallMax: largest(queued),
+    };
+}
+
+function startProfiledApp(name) {
+    const status = spawnSync('docker', [...profileCompose, 'up', '-d', '--wait', 'app'], {
+        stdio: 'inherit',
+        env: { ...process.env, PROFILE_NAME: name },
+    }).status;
+    if (status !== 0) throw new Error('profiled app did not start');
+}
+
+function stopProfiledApp(name) {
+    spawnSync('docker', [...profileCompose, 'stop', 'app'], {
+        stdio: 'inherit',
+        env: { ...process.env, PROFILE_NAME: name },
+    });
+}
+
+function runExplain(dir) {
+    const output = capture(
+        'docker',
+        [...compose, 'exec', '-T', 'db', 'psql', '-U', 'journal', '-d', 'journal_load'],
+        readFileSync('load/explain-create-grade.sql', 'utf8')
+    );
+    if (output === null) throw new Error('EXPLAIN ANALYZE for createGrade failed');
+    writeFileSync(path.join(dir, 'explain-createGrade.txt'), `${output}\n`);
+}
+
+function fixed(value, digits = 2) {
+    return value === null || value === undefined ? '-' : value.toFixed(digits);
+}
+
+function writeProfileReport(dir, info, results) {
+    const areaNames = [
+        ['idle', 'очікування (idle)'],
+        ['app', 'код застосунку'],
+        ['fastify', 'fastify'],
+        ['pg', 'pg'],
+        ['pino', 'логування (pino)'],
+        ['deps', 'інші залежності'],
+        ['node', 'Node і V8'],
+        ['gc', 'GC'],
+        ['program', '(program)'],
+    ];
+    const lines = [
+        ...header('Профіль під навантаженням', info),
+        '## Параметри',
+        '',
+        `- **Швидкість:** ${config.rate} запитів/с, прогрів ${config.warmupSeconds} с, вимір ${config.durationSeconds} с, по одному прогону на сценарій; запас VU ${config.vuReserve}`,
+        '- **Профайлер:** node --cpu-prof (вибірки V8), preload через --import: eventLoopUtilization, monitorEventLoopDelay (роздільність 1 мс), process.memoryUsage, обгортка Pool.prototype.connect',
+        '- Усі цифри - лише за вікно виміру, без прогріву. Латентність тут з профайлером, для порівняння з базовою лінією не використовується.',
+        '',
+        '## Де йде час основного потоку',
+        '',
+        'Частка часу вибірок CPU-профілю, %. idle - event loop чекає на I/O (БД, мережа).',
+        '',
+        `| Сценарій | ${areaNames.map(([, title]) => title).join(' | ')} |`,
+        `| --- | ${areaNames.map(() => '---').join(' | ')} |`,
+    ];
+    for (const result of results) {
+        const areas = result.profile.areas;
+        lines.push(
+            `| ${result.scenario} | ${areaNames.map(([key]) => fixed(areas[key] ?? 0, 1)).join(' | ')} |`
+        );
+    }
+    lines.push(
+        '',
+        "## Event loop і пам'ять",
+        '',
+        '| Сценарій | ELU, медіана | ELU, max | Затримка event loop p99, мс (медіана по секундах) | Затримка max, мс | RSS max, МіБ | Heap max, МіБ | p50 / p95 / p99 з профайлером, мс |',
+        '| --- | --- | --- | --- | --- | --- | --- | --- |'
+    );
+    for (const result of results) {
+        const metrics = result.metrics;
+        lines.push(
+            `| ${result.scenario} | ${fixed(metrics.eluMedian)} | ${fixed(metrics.eluMax)} | ${fixed(metrics.delayP99MedianMs)} | ${fixed(metrics.delayMaxMs)} | ${fixed(metrics.rssMaxMiB, 0)} | ${fixed(metrics.heapMaxMiB, 0)} | ${ms(result.p50)} / ${ms(result.p95)} / ${ms(result.p99)} |`
+        );
+    }
+    lines.push(
+        '',
+        "## Пул з'єднань",
+        '',
+        `Кожне взяття з'єднання (pool.query і pool.connect): скільки чекало і скільки запитів уже стояло в черзі. Розмір пулу: DATABASE_POOL_MAX (за замовчуванням 10).`,
+        '',
+        "| Сценарій | Взять з'єднання | Очікування p50 / p95 / p99, мс | Очікування max, мс | Чекали > 1 мс, % | У черзі перед запитом p95 / max | Черга max (кожні 10 мс) | З'єднань max |",
+        '| --- | --- | --- | --- | --- | --- | --- | --- |'
+    );
+    for (const result of results) {
+        const metrics = result.metrics;
+        lines.push(
+            `| ${result.scenario} | ${metrics.acquisitions} | ${fixed(metrics.waitP50Ms)} / ${fixed(metrics.waitP95Ms)} / ${fixed(metrics.waitP99Ms)} | ${fixed(metrics.waitMaxMs)} | ${fixed(metrics.waitedOver1Ms, 1)} | ${metrics.queuedAtCallP95 ?? '-'} / ${metrics.queuedAtCallMax ?? '-'} | ${metrics.poolQueueMax ?? '-'} | ${metrics.poolTotalMax ?? '-'} |`
+        );
+    }
+    lines.push('', '## Найважчі функції (self time, без idle)', '');
+    for (const result of results) {
+        lines.push(
+            `### ${result.scenario}`,
+            '',
+            '| % часу | Функція |',
+            '| --- | --- |',
+            ...result.profile.top.map((item) => `| ${fixed(item.percent, 1)} | \`${item.name}\` |`),
+            ''
+        );
+    }
+    lines.push(
+        '## Файли',
+        '',
+        '- `<сценарій>.cpuprofile` - відкривається в Chrome DevTools (Performance → Load profile) або speedscope;',
+        "- `<сценарій>.metrics.json` - сирі секундні метрики і всі взяття з'єднань;",
+        '- `explain-createGrade.txt` - EXPLAIN (ANALYZE, BUFFERS) усіх запитів POST /grades.'
+    );
+    writeFileSync(path.join(dir, 'profile.md'), `${lines.join('\n')}\n`);
+    writeFileSync(
+        path.join(dir, 'profile.json'),
+        JSON.stringify({ ...info, config, results }, null, 4)
+    );
+}
+
+async function runProfile() {
+    if (!Number.isInteger(config.rate) || config.rate <= 0) {
+        throw new Error('load/load.config.json: rate is not set, run make load-calibrate first');
+    }
+    let fixture = loadData();
+    const needed = Math.ceil(config.rate * (config.warmupSeconds + config.durationSeconds)) + 2;
+    if (config.scenarios.includes('createGrade') && needed > fixture.freePairs.length) {
+        throw new Error(
+            `createGrade needs ${needed} free pairs at ${config.rate} requests/s, fixture has ${fixture.freePairs.length}`
+        );
+    }
+    const stamp = `${timestamp()}-profile`;
+    const dir = prepare(stamp);
+    mkdirSync(PROFILES_DIR, { recursive: true });
+    chmodSync(PROFILES_DIR, 0o777);
+    const startedAt = new Date().toISOString();
+    const results = [];
+    let fresh = true;
+    for (const scenario of config.scenarios) {
+        if (!fresh) fixture = loadData();
+        fresh = false;
+        const name = `${stamp}-${scenario}`;
+        startProfiledApp(name);
+        let result;
+        try {
+            result = await runK6({
+                scenario,
+                rate: config.rate,
+                warmupSeconds: config.warmupSeconds,
+                durationSeconds: config.durationSeconds,
+                out: `${stamp}/${scenario}.json`,
+            });
+        } finally {
+            stopProfiledApp(name);
+        }
+        const cpuFile = path.join(dir, `${scenario}.cpuprofile`);
+        const metricsFile = path.join(dir, `${scenario}.metrics.json`);
+        renameSync(path.join(PROFILES_DIR, `${name}.cpuprofile`), cpuFile);
+        renameSync(path.join(PROFILES_DIR, `${name}.metrics.json`), metricsFile);
+        const metrics = JSON.parse(readFileSync(metricsFile, 'utf8'));
+        results.push({
+            ...result,
+            profile: analyzeCpuProfile(cpuFile, metrics.clock, result.window),
+            metrics: analyzeMetrics(metrics, result.window),
+        });
+    }
+    loadData();
+    runExplain(dir);
+    const info = { ...information(fixture, results[0]), startedAt };
+    writeProfileReport(dir, info, results);
+    process.stdout.write(`Report: ${path.join(dir, 'profile.md')}\n`);
+    return true;
+}
+
+const modes = { run: runLoad, calibrate: runCalibration, profile: runProfile };
+
 try {
-    const ok = mode === 'calibrate' ? await runCalibration() : await runLoad();
+    if (!modes[mode]) throw new Error(`unknown mode: ${mode}`);
+    const ok = mode === 'calibrate' ? await runCalibration() : await modes[mode]();
     process.exit(ok ? 0 : 1);
 } catch (error) {
     process.stderr.write(`${error.message}\n`);

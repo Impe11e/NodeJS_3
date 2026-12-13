@@ -1,4 +1,4 @@
-.PHONY: check test mutation lint format-check build typecheck-tests smoke-test clean install proxy-up proxy-down up down logs db-port url load-data load-down load load-calibrate
+.PHONY: check test mutation lint format-check build typecheck-tests smoke-test clean install proxy-up proxy-down up down logs db-port url load-data load-down load load-calibrate profile
 
 BRANCH := $(shell git rev-parse --abbrev-ref HEAD)
 SLUG := $(shell echo '$(BRANCH)' | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$$//' | cut -c1-40)
@@ -82,3 +82,6 @@ load:
 
 load-calibrate:
 	node scripts/run-load.mjs calibrate
+
+profile:
+	node scripts/run-load.mjs profile
