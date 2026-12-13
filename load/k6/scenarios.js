@@ -39,6 +39,22 @@ const subjectIds = [...new Set(teachers.map((teacher) => teacher.subjectId))].so
 const teachersBySubject = groupIndexes(teachers, (teacher) => teacher.subjectId);
 const lessonsByGroup = groupIndexes(lessons, (lesson) => lesson.groupId);
 const warmupIterations = Math.ceil(RATE * WARMUP) + 1;
+const phaseIterations = Math.ceil(RATE * Math.max(WARMUP, DURATION)) + 2;
+const postSlots = new SharedArray('postSlots', () => {
+    if (SCENARIO !== 'mixed') return [];
+    const slots = [];
+    let count = 0;
+    for (let index = 0; index < phaseIterations; index += 1) {
+        if (mixedRequest(index) === 'createGrade') {
+            slots.push(count);
+            count += 1;
+        } else {
+            slots.push(-1);
+        }
+    }
+    return slots;
+});
+const warmupSlots = SCENARIO === 'mixed' ? countPosts(warmupIterations) : warmupIterations;
 
 const measuredDuration = new Trend('measured_duration', true);
 const measuredRequests = new Counter('measured_requests');
@@ -131,8 +147,9 @@ const requests = {
         });
     },
     createGrade(index, phase) {
-        const position = phase === 'warmup' ? freePairs.length - 1 - index : index;
-        if (phase !== 'warmup' && position >= freePairs.length - warmupIterations) {
+        const slot = SCENARIO === 'mixed' ? postSlots[index] : index;
+        const position = phase === 'warmup' ? freePairs.length - 1 - slot : slot;
+        if (phase !== 'warmup' && position >= freePairs.length - warmupSlots) {
             exec.test.abort('free pairs for POST /grades are exhausted');
         }
         const pair = freePairs[position];
@@ -158,6 +175,14 @@ const requests = {
         });
     },
 };
+
+function countPosts(iterations) {
+    let count = 0;
+    for (let index = 0; index < iterations; index += 1) {
+        if (mixedRequest(index) === 'createGrade') count += 1;
+    }
+    return count;
+}
 
 function mixedRequest(index) {
     const roll = random(index, 9) * 100;

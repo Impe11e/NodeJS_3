@@ -1,5 +1,5 @@
 import { execFile, spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -11,6 +11,25 @@ const K6_CONTAINER = 'node3-load-k6';
 const ELAPSED_RE = /running \((?:(\d+)m)?(\d+(?:\.\d+)?)s\)/;
 const SUMMARY_RE = / rate=\d+\/s /;
 const execFileAsync = promisify(execFile);
+const CHECKPOINT_RE =
+    /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+) UTC .*checkpoint (starting|complete): ?(.*)$/;
+const PG_SNAPSHOT_SQL =
+    "SELECT json_build_object('at', now(), 'checkpointer', (SELECT row_to_json(c) FROM pg_stat_checkpointer c), 'wal', (SELECT row_to_json(w) FROM pg_stat_wal w))";
+const CHECKPOINTER_FIELDS = [
+    'num_timed',
+    'num_requested',
+    'buffers_written',
+    'write_time',
+    'sync_time',
+];
+const WAL_FIELDS = [
+    'wal_records',
+    'wal_fpi',
+    'wal_bytes',
+    'wal_buffers_full',
+    'wal_write',
+    'wal_sync',
+];
 const userArgs =
     typeof process.getuid === 'function'
         ? ['--user', `${process.getuid()}:${process.getgid()}`]
@@ -86,7 +105,88 @@ function summarizeResources(samples) {
     return summary;
 }
 
+function pgSnapshot() {
+    const output = capture('docker', [
+        ...compose,
+        'exec',
+        '-T',
+        'db',
+        'psql',
+        '-U',
+        'journal',
+        '-d',
+        'journal_load',
+        '-tA',
+        '-c',
+        PG_SNAPSHOT_SQL,
+    ]);
+    return output ? JSON.parse(output) : null;
+}
+
+function pgDelta(before, after) {
+    if (!before || !after) return null;
+    const delta = {};
+    for (const field of CHECKPOINTER_FIELDS) {
+        delta[field] = after.checkpointer[field] - before.checkpointer[field];
+    }
+    for (const field of WAL_FIELDS) {
+        delta[field] = after.wal[field] - before.wal[field];
+    }
+    return delta;
+}
+
+function checkpointEvents(since) {
+    const output = capture('docker', [
+        ...compose,
+        'logs',
+        '--no-log-prefix',
+        '--since',
+        since,
+        'db',
+    ]);
+    if (!output) return [];
+    return output
+        .split('\n')
+        .map((line) => CHECKPOINT_RE.exec(line))
+        .filter(Boolean)
+        .map((match) => ({
+            at: new Date(`${match[1].replace(' ', 'T')}Z`).toISOString(),
+            type: match[2],
+            details: match[3],
+        }));
+}
+
+function checkpointOverlap(events, windowStart, windowEnd) {
+    const intervals = [];
+    let current = null;
+    for (const event of events) {
+        if (event.type === 'starting') {
+            current = { start: event.at, reason: event.details, end: null };
+            intervals.push(current);
+        } else if (current) {
+            current.end = event.at;
+            current = null;
+        }
+    }
+    let seconds = 0;
+    const overlapping = [];
+    for (const interval of intervals) {
+        const start = Date.parse(interval.start);
+        const end = interval.end ? Date.parse(interval.end) : Date.parse(windowEnd);
+        const overlap =
+            Math.min(end, Date.parse(windowEnd)) - Math.max(start, Date.parse(windowStart));
+        if (overlap > 0) {
+            seconds += overlap / 1000;
+            overlapping.push(interval);
+        }
+    }
+    return { seconds, intervals: overlapping };
+}
+
 async function runK6({ scenario, rate, warmupSeconds, durationSeconds, out }) {
+    const tracksPostgres = scenario === 'createGrade';
+    const logsSince = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+    const pgBefore = tracksPostgres ? pgSnapshot() : null;
     const [appId, dbId] = containerIds();
     const targets = [
         { label: 'app', ref: appId },
@@ -124,6 +224,7 @@ async function runK6({ scenario, rate, warmupSeconds, durationSeconds, out }) {
         { stdio: ['ignore', 'pipe', 'inherit'] }
     );
     let elapsed = 0;
+    let testStartedAt = null;
     let finished = false;
     let buffer = '';
     child.stdout.setEncoding('utf8');
@@ -133,7 +234,10 @@ async function runK6({ scenario, rate, warmupSeconds, durationSeconds, out }) {
         buffer = lines.pop();
         for (const line of lines) {
             const match = ELAPSED_RE.exec(line);
-            if (match) elapsed = Number(match[1] ?? 0) * 60 + Number(match[2]);
+            if (match) {
+                elapsed = Number(match[1] ?? 0) * 60 + Number(match[2]);
+                if (testStartedAt === null) testStartedAt = Date.now() - elapsed * 1000;
+            }
             if (SUMMARY_RE.test(line)) process.stdout.write(`${line}\n`);
         }
     });
@@ -156,11 +260,34 @@ async function runK6({ scenario, rate, warmupSeconds, durationSeconds, out }) {
     }
     const status = await exited;
     const result = JSON.parse(readFileSync(path.join('reports/load', out), 'utf8'));
-    return { ...result, k6ExitCode: status, resources: summarizeResources(samples) };
+    const measured = { ...result, k6ExitCode: status, resources: summarizeResources(samples) };
+    if (!tracksPostgres) return measured;
+    const pgAfter = pgSnapshot();
+    const measureStart = new Date(
+        (testStartedAt ?? Date.now()) + warmupSeconds * 1000
+    ).toISOString();
+    const measureEnd = new Date(Date.parse(measureStart) + durationSeconds * 1000).toISOString();
+    return {
+        ...measured,
+        postgres: {
+            measureStart,
+            measureEnd,
+            delta: pgDelta(pgBefore, pgAfter),
+            checkpoints: checkpointOverlap(checkpointEvents(logsSince), measureStart, measureEnd),
+        },
+    };
 }
 
 function timestamp() {
     return new Date().toISOString().replace(/\..+$/, '').replace(/:/g, '-');
+}
+
+function readSystemFile(file) {
+    try {
+        return existsSync(file) ? readFileSync(file, 'utf8').trim() : null;
+    } catch {
+        return null;
+    }
 }
 
 function machine() {
@@ -172,6 +299,8 @@ function machine() {
         cpuCount: cpus.length,
         memoryGb: Math.round((os.totalmem() / 1024 ** 3) * 10) / 10,
         os: `${os.type()} ${os.release()} ${os.arch()}`,
+        powerProfile: readSystemFile('/sys/firmware/acpi/platform_profile'),
+        cpuGovernor: readSystemFile('/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor'),
         dockerCpus: dockerCpus ? Number(dockerCpus) : null,
         dockerMemoryGb: dockerMemory
             ? Math.round((Number(dockerMemory) / 1024 ** 3) * 10) / 10
@@ -230,6 +359,7 @@ function header(title, info) {
         `- **SHA (/version):** \`${info.sha}\``,
         `- **Дата:** ${info.startedAt}`,
         `- **Машина:** ${info.machine.cpuModel}, ${info.machine.cpuCount} CPU, ${info.machine.memoryGb} ГБ RAM, ${info.machine.os}`,
+        `- **Живлення:** профіль ${info.machine.powerProfile ?? 'невідомо'}, governor ${info.machine.cpuGovernor ?? 'невідомо'}`,
         `- **Docker:** ${info.machine.dockerCpus} CPU, ${info.machine.dockerMemoryGb} ГБ RAM; застосунок, БД і k6 на одній машині`,
         `- **k6:** ${info.k6}`,
         `- **Дані:** ${info.data.students} студентів, ${info.data.lessons} занять, ${info.data.freePairs} вільних пар; перестворюються перед кожним прогоном`,
@@ -271,6 +401,26 @@ function writeReport(dir, info, results) {
         const resources = result.resources;
         lines.push(
             `| ${result.scenario} | ${result.round} | ${cpu(resources, 'app')} | ${cpu(resources, 'db')} | ${cpu(resources, 'k6')} | ${memory(resources, 'app')} | ${memory(resources, 'db')} | ${memory(resources, 'k6')} | ${resources?.samples ?? 0} |`
+        );
+    }
+    lines.push(
+        '',
+        '## Postgres під час createGrade',
+        '',
+        `Лічильники - різниця pg_stat_checkpointer і pg_stat_wal до і після всього прогону (прогрів + вимір). Checkpoint у вимірі - скільки секунд із ${config.durationSeconds}-секундного виміру перетиналися з checkpoint за логами Postgres.`,
+        '',
+        '| Повтор | p95, мс | p99, мс | Checkpoint у вимірі, с | Причина | Checkpoint-ів (timed / requested) | buffers_written | write_time, мс | sync_time, мс | WAL, МБ | wal_fpi | wal_buffers_full | wal_write | wal_sync |',
+        '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |'
+    );
+    for (const result of results.filter((item) => item.postgres)) {
+        const { delta, checkpoints } = result.postgres;
+        const reasons =
+            [...new Set(checkpoints.intervals.map((interval) => interval.reason))].join(', ') ||
+            '-';
+        lines.push(
+            delta
+                ? `| ${result.round} | ${ms(result.p95)} | ${ms(result.p99)} | ${checkpoints.seconds.toFixed(1)} | ${reasons} | ${delta.num_timed} / ${delta.num_requested} | ${delta.buffers_written} | ${delta.write_time} | ${delta.sync_time} | ${(delta.wal_bytes / 1024 ** 2).toFixed(1)} | ${delta.wal_fpi} | ${delta.wal_buffers_full} | ${delta.wal_write} | ${delta.wal_sync} |`
+                : `| ${result.round} | ${ms(result.p95)} | ${ms(result.p99)} | ${checkpoints.seconds.toFixed(1)} | ${reasons} | - | - | - | - | - | - | - | - | - |`
         );
     }
     lines.push(
@@ -361,21 +511,22 @@ async function runLoad() {
     if (!Number.isInteger(config.rate) || config.rate <= 0) {
         throw new Error('load/load.config.json: rate is not set, run make load-calibrate first');
     }
+    let fixture = loadData();
+    const needed = Math.ceil(config.rate * (config.warmupSeconds + config.durationSeconds)) + 2;
+    if (config.scenarios.includes('createGrade') && needed > fixture.freePairs.length) {
+        throw new Error(
+            `createGrade needs ${needed} free pairs at ${config.rate} requests/s, fixture has ${fixture.freePairs.length}`
+        );
+    }
     const stamp = timestamp();
     const dir = prepare(stamp);
     const startedAt = new Date().toISOString();
     const results = [];
-    let fixture = null;
+    let fresh = true;
     for (let round = 1; round <= config.rounds; round += 1) {
         for (const scenario of config.scenarios) {
-            fixture = loadData();
-            const needed =
-                Math.ceil(config.rate * (config.warmupSeconds + config.durationSeconds)) + 2;
-            if (scenario === 'createGrade' && needed > fixture.freePairs.length) {
-                throw new Error(
-                    `createGrade needs ${needed} free pairs, fixture has ${fixture.freePairs.length}`
-                );
-            }
+            if (!fresh) fixture = loadData();
+            fresh = false;
             const result = await runK6({
                 scenario,
                 rate: config.rate,
