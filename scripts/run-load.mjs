@@ -1,11 +1,16 @@
-import { spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 
 const mode = process.argv[2] ?? 'run';
 const config = JSON.parse(readFileSync('load/load.config.json', 'utf8'));
 const compose = ['compose', '-p', 'node3-load', '-f', 'docker-compose.load.yml'];
+const K6_CONTAINER = 'node3-load-k6';
+const ELAPSED_RE = /running \((?:(\d+)m)?(\d+(?:\.\d+)?)s\)/;
+const SUMMARY_RE = / rate=\d+\/s /;
+const execFileAsync = promisify(execFile);
 const userArgs =
     typeof process.getuid === 'function'
         ? ['--user', `${process.getuid()}:${process.getgid()}`]
@@ -27,33 +32,131 @@ function loadData() {
     return JSON.parse(readFileSync('reports/load/fixture.json', 'utf8'));
 }
 
-function runK6({ scenario, rate, warmupSeconds, durationSeconds, out }) {
-    const status = run('docker', [
-        ...compose,
-        'run',
-        '--rm',
-        ...userArgs,
-        '-e',
-        `SCENARIO=${scenario}`,
-        '-e',
-        `RATE=${rate}`,
-        '-e',
-        `WARMUP=${warmupSeconds}`,
-        '-e',
-        `DURATION=${durationSeconds}`,
-        '-e',
-        `SEED=${config.seed}`,
-        '-e',
-        `VU_RESERVE=${config.vuReserve}`,
-        '-e',
-        `OUT=/reports/${out}`,
-        'k6',
-        'run',
-        '--quiet',
-        '/scripts/scenarios.js',
-    ]);
+function containerIds() {
+    return ['app', 'db'].map((service) => capture('docker', [...compose, 'ps', '-q', service]));
+}
+
+function toMiB(text) {
+    const match = /([\d.]+)\s*([KMG]i?B)/.exec(text);
+    if (!match) return null;
+    const factor = { KiB: 1 / 1024, KB: 1 / 1024, MiB: 1, MB: 1, GiB: 1024, GB: 1024 }[match[2]];
+    return Number(match[1]) * factor;
+}
+
+async function sampleResources(targets) {
+    try {
+        const { stdout } = await execFileAsync('docker', [
+            'stats',
+            '--no-stream',
+            '--format',
+            '{{.ID}};{{.Name}};{{.CPUPerc}};{{.MemUsage}}',
+            ...targets.map((target) => target.ref),
+        ]);
+        const rows = stdout.trim().split('\n');
+        const sample = {};
+        for (const target of targets) {
+            const row = rows
+                .map((line) => line.split(';'))
+                .find(([id, name]) => target.ref.startsWith(id) || name === target.ref);
+            if (row) {
+                sample[target.label] = {
+                    cpu: Number.parseFloat(row[2]),
+                    memMiB: toMiB(row[3].split('/')[0]),
+                };
+            }
+        }
+        return sample;
+    } catch {
+        return null;
+    }
+}
+
+function summarizeResources(samples) {
+    const summary = { samples: samples.length };
+    for (const label of ['app', 'db', 'k6']) {
+        const values = samples.map((sample) => sample[label]).filter(Boolean);
+        if (values.length === 0) continue;
+        const cpu = values.map((value) => value.cpu);
+        summary[label] = {
+            cpuMedian: median(cpu),
+            cpuMax: Math.max(...cpu),
+            memMaxMiB: Math.max(...values.map((value) => value.memMiB ?? 0)),
+        };
+    }
+    return summary;
+}
+
+async function runK6({ scenario, rate, warmupSeconds, durationSeconds, out }) {
+    const [appId, dbId] = containerIds();
+    const targets = [
+        { label: 'app', ref: appId },
+        { label: 'db', ref: dbId },
+        { label: 'k6', ref: K6_CONTAINER },
+    ].filter((target) => target.ref);
+    const child = spawn(
+        'docker',
+        [
+            ...compose,
+            'run',
+            '--rm',
+            '-T',
+            '--name',
+            K6_CONTAINER,
+            ...userArgs,
+            '-e',
+            `SCENARIO=${scenario}`,
+            '-e',
+            `RATE=${rate}`,
+            '-e',
+            `WARMUP=${warmupSeconds}`,
+            '-e',
+            `DURATION=${durationSeconds}`,
+            '-e',
+            `SEED=${config.seed}`,
+            '-e',
+            `VU_RESERVE=${config.vuReserve}`,
+            '-e',
+            `OUT=/reports/${out}`,
+            'k6',
+            'run',
+            '/scripts/scenarios.js',
+        ],
+        { stdio: ['ignore', 'pipe', 'inherit'] }
+    );
+    let elapsed = 0;
+    let finished = false;
+    let buffer = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+        buffer += chunk;
+        const lines = buffer.split('\n');
+        buffer = lines.pop();
+        for (const line of lines) {
+            const match = ELAPSED_RE.exec(line);
+            if (match) elapsed = Number(match[1] ?? 0) * 60 + Number(match[2]);
+            if (SUMMARY_RE.test(line)) process.stdout.write(`${line}\n`);
+        }
+    });
+    const exited = new Promise((resolve) => {
+        child.on('close', (code) => {
+            finished = true;
+            resolve(code ?? 1);
+        });
+    });
+    const samples = [];
+    const windowStart = warmupSeconds + 1;
+    const windowEnd = warmupSeconds + durationSeconds - 1;
+    while (!finished) {
+        if (elapsed >= windowStart && elapsed <= windowEnd) {
+            const sample = await sampleResources(targets);
+            if (sample && !finished && elapsed <= windowEnd + 1) samples.push(sample);
+        } else {
+            await new Promise((resolve) => setTimeout(resolve, 200));
+        }
+    }
+    const status = await exited;
     const result = JSON.parse(readFileSync(path.join('reports/load', out), 'utf8'));
-    return { ...result, k6ExitCode: status };
+    return { ...result, k6ExitCode: status, resources: summarizeResources(samples) };
 }
 
 function timestamp() {
@@ -102,6 +205,20 @@ function spread(values) {
     };
 }
 
+function cpu(resources, label) {
+    const value = resources?.[label];
+    return value ? `${value.cpuMedian.toFixed(0)} / ${value.cpuMax.toFixed(0)}` : '-';
+}
+
+function memory(resources, label) {
+    const value = resources?.[label];
+    return value ? value.memMaxMiB.toFixed(0) : '-';
+}
+
+function resourceNote() {
+    return 'CPU - % одного ядра (100% = 1 ядро), медіана / максимум за вимір без прогріву (docker stats); RAM - максимум, МіБ.';
+}
+
 function passed(result) {
     return result.thresholdsPassed && result.k6ExitCode === 0;
 }
@@ -139,6 +256,21 @@ function writeReport(dir, info, results) {
     for (const result of results) {
         lines.push(
             `| ${result.scenario} | ${result.round} | ${ms(result.p50)} | ${ms(result.p95)} | ${ms(result.p99)} | ${result.requestsPerSecond.toFixed(1)} | ${result.requests} | ${result.failedRequests} | ${result.droppedWarmup} / ${result.droppedMeasure} | ${result.maxVUs} | ${passed(result) ? 'ok' : 'FAIL'} |`
+        );
+    }
+    lines.push(
+        '',
+        '## Ресурси',
+        '',
+        resourceNote(),
+        '',
+        '| Сценарій | Повтор | CPU застосунку, % | CPU БД, % | CPU k6, % | RAM застосунку | RAM БД | RAM k6 | Замірів |',
+        '| --- | --- | --- | --- | --- | --- | --- | --- | --- |'
+    );
+    for (const result of results) {
+        const resources = result.resources;
+        lines.push(
+            `| ${result.scenario} | ${result.round} | ${cpu(resources, 'app')} | ${cpu(resources, 'db')} | ${cpu(resources, 'k6')} | ${memory(resources, 'app')} | ${memory(resources, 'db')} | ${memory(resources, 'k6')} | ${resources?.samples ?? 0} |`
         );
     }
     lines.push(
@@ -183,12 +315,14 @@ function writeCalibrationReport(dir, info, results) {
         '',
         '## Сходинки',
         '',
-        '| Задано, запитів/с | Отримано, запитів/с | p50, мс | p95, мс | p99, мс | Помилок | Пропущено (прогрів / вимір) | VU max | Пороги |',
-        '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+        resourceNote(),
+        '',
+        '| Задано, запитів/с | Отримано, запитів/с | p50, мс | p95, мс | p99, мс | Помилок | Пропущено (прогрів / вимір) | VU max | CPU застосунку, % | CPU БД, % | CPU k6, % | RAM застосунку | RAM БД | Пороги |',
+        '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
     ];
     for (const result of results) {
         lines.push(
-            `| ${result.rate} | ${result.requestsPerSecond.toFixed(1)} | ${ms(result.p50)} | ${ms(result.p95)} | ${ms(result.p99)} | ${result.failedRequests} | ${result.droppedWarmup} / ${result.droppedMeasure} | ${result.maxVUs} | ${passed(result) ? 'ok' : 'FAIL'} |`
+            `| ${result.rate} | ${result.requestsPerSecond.toFixed(1)} | ${ms(result.p50)} | ${ms(result.p95)} | ${ms(result.p99)} | ${result.failedRequests} | ${result.droppedWarmup} / ${result.droppedMeasure} | ${result.maxVUs} | ${cpu(result.resources, 'app')} | ${cpu(result.resources, 'db')} | ${cpu(result.resources, 'k6')} | ${memory(result.resources, 'app')} | ${memory(result.resources, 'db')} | ${passed(result) ? 'ok' : 'FAIL'} |`
         );
     }
     lines.push(
@@ -223,7 +357,7 @@ function information(fixture, firstResult) {
     };
 }
 
-function runLoad() {
+async function runLoad() {
     if (!Number.isInteger(config.rate) || config.rate <= 0) {
         throw new Error('load/load.config.json: rate is not set, run make load-calibrate first');
     }
@@ -242,7 +376,7 @@ function runLoad() {
                     `createGrade needs ${needed} free pairs, fixture has ${fixture.freePairs.length}`
                 );
             }
-            const result = runK6({
+            const result = await runK6({
                 scenario,
                 rate: config.rate,
                 warmupSeconds: config.warmupSeconds,
@@ -258,7 +392,7 @@ function runLoad() {
     return results.every(passed);
 }
 
-function runCalibration() {
+async function runCalibration() {
     const { scenario, warmupSeconds, durationSeconds, rates } = config.calibration;
     const stamp = `${timestamp()}-calibration`;
     const dir = prepare(stamp);
@@ -267,7 +401,7 @@ function runCalibration() {
     let fixture = null;
     for (const rate of rates) {
         fixture = loadData();
-        const result = runK6({
+        const result = await runK6({
             scenario,
             rate,
             warmupSeconds,
@@ -284,7 +418,7 @@ function runCalibration() {
 }
 
 try {
-    const ok = mode === 'calibrate' ? runCalibration() : runLoad();
+    const ok = mode === 'calibrate' ? await runCalibration() : await runLoad();
     process.exit(ok ? 0 : 1);
 } catch (error) {
     process.stderr.write(`${error.message}\n`);
