@@ -1,25 +1,36 @@
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
+    resolve: {
+        alias: {
+            '@journal/grades': fileURLToPath(
+                new URL('./packages/grades/src/index.ts', import.meta.url)
+            ),
+        },
+    },
     test: {
         environment: 'node',
         restoreMocks: true,
         mockReset: true,
         coverage: {
             provider: 'v8',
-            include: ['src/**/*.ts'],
+            include: ['src/**/*.ts', 'packages/grades/src/**/*.ts'],
             exclude: [
                 'src/server.ts',
                 'src/db/runSqlFile.ts',
                 'src/db/runMigrations.ts',
                 'src/types/**',
+                'packages/grades/src/index.ts',
+                'packages/grades/src/ports.ts',
+                'packages/grades/src/types.ts',
             ],
             reporter: ['text', 'html'],
             reportsDirectory: 'coverage',
             thresholds: {
                 branches: 80,
                 lines: 80,
-                'src/services/grades.service.ts': {
+                'packages/grades/src/**/*.ts': {
                     branches: 100,
                 },
             },
@@ -29,7 +40,7 @@ export default defineConfig({
                 extends: true,
                 test: {
                     name: 'unit',
-                    include: ['tests/unit/**/*.test.ts'],
+                    include: ['tests/unit/**/*.test.ts', 'packages/grades/tests/**/*.test.ts'],
                 },
             },
             {

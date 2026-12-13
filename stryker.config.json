@@ -4,8 +4,8 @@
     "vitest": {
         "configFile": "vitest.config.ts"
     },
-    "mutate": ["src/services/grades.service.ts"],
-    "testFiles": ["tests/unit/**/*.test.ts"],
+    "mutate": ["packages/grades/src/**/*.ts"],
+    "testFiles": ["packages/grades/tests/**/*.test.ts"],
     "coverageAnalysis": "perTest",
     "reporters": ["html", "clear-text", "progress"],
     "htmlReporter": {

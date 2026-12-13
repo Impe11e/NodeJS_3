@@ -1,0 +1,20 @@
+{
+    "name": "@journal/grades",
+    "version": "1.0.0",
+    "description": "Модуль оцінок електронного журналу: бізнес-логіка без залежностей від БД, HTTP і логера",
+    "private": true,
+    "type": "module",
+    "exports": {
+        ".": {
+            "types": "./dist/index.d.ts",
+            "default": "./dist/index.js"
+        }
+    },
+    "files": [
+        "dist"
+    ],
+    "scripts": {
+        "build": "tsc -b"
+    },
+    "license": "ISC"
+}

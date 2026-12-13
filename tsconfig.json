@@ -12,7 +12,13 @@
         "noUnusedParameters": true,
         "esModuleInterop": true,
         "skipLibCheck": true,
-        "forceConsistentCasingInFileNames": true
+        "forceConsistentCasingInFileNames": true,
+        "tsBuildInfoFile": "./dist/.tsbuildinfo"
     },
-    "include": ["src/**/*"]
+    "include": ["src/**/*"],
+    "references": [
+        {
+            "path": "./packages/grades"
+        }
+    ]
 }

@@ -64,6 +64,19 @@ export default [
         },
     },
 
+    {
+        files: ['packages/grades/**/*.ts'],
+        rules: {
+            'no-restricted-imports': [
+                'error',
+                {
+                    paths: ['pg', 'fastify', 'pino', 'dotenv'],
+                    patterns: ['pg-*', '@fastify/*', 'pino-*', '../../*', '@journal/*'],
+                },
+            ],
+        },
+    },
+
     // Вимкнення правил ESLint, які можуть конфліктувати з Prettier
     prettierConfig,
 ];

@@ -1,8 +1,11 @@
 FROM node:22-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
+COPY packages/grades/package.json ./packages/grades/
 RUN npm ci --ignore-scripts
 COPY tsconfig.json ./
+COPY packages/grades/tsconfig.json ./packages/grades/
+COPY packages/grades/src ./packages/grades/src
 COPY src ./src
 RUN npm run build
 
@@ -10,7 +13,9 @@ FROM node:22-alpine
 WORKDIR /app
 ENV NODE_ENV=production
 COPY package.json package-lock.json ./
+COPY packages/grades/package.json ./packages/grades/
 RUN npm ci --omit=dev --ignore-scripts
+COPY --from=build /app/packages/grades/dist ./packages/grades/dist
 COPY --from=build /app/dist ./dist
 COPY db ./db
 ARG GIT_COMMIT_SHA=unknown
