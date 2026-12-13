@@ -1,5 +1,5 @@
 {
-    "rate": 600,
+    "rate": 840,
     "warmupSeconds": 10,
     "durationSeconds": 30,
     "rounds": 3,
