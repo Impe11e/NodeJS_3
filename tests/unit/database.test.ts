@@ -4,7 +4,7 @@ import {
     DatabaseUnavailableError,
     initDatabase,
     query,
-    withTransaction,
+    queryOnce,
 } from '../../src/db/database.js';
 import { sql } from '../../src/db/sql.js';
 import { AppError } from '../../src/errors/appError.js';
@@ -129,49 +129,91 @@ describe('query — ретраї', () => {
     });
 });
 
-describe('withTransaction — ретраї з’єднання', () => {
+describe('queryOnce — повтор лише взяття з’єднання', () => {
     function fakeClient() {
         return { query: vi.fn().mockResolvedValue(rows), release: vi.fn() };
     }
 
-    test('таймаут з’єднання один раз — повтор, транзакція виконується', async () => {
+    test('успіх — запит виконується один раз, з’єднання повертається в пул', async () => {
         const client = fakeClient();
-        pool.connect
-            .mockRejectedValueOnce(new Error('Connection terminated due to connection timeout'))
-            .mockResolvedValueOnce(client);
-        const operation = vi.fn().mockResolvedValue('done');
+        pool.connect.mockResolvedValueOnce(client);
 
-        const result = await withTransaction(operation);
+        const result = await queryOnce(statement);
 
-        expect(result).toBe('done');
-        expect(pool.connect).toHaveBeenCalledTimes(2);
-        expect(operation).toHaveBeenCalledExactlyOnceWith(client);
-        expect(client.query.mock.calls).toEqual([['BEGIN'], ['COMMIT']]);
-        expect(client.release).toHaveBeenCalledOnce();
+        expect(result).toBe(rows);
+        expect(pool.connect).toHaveBeenCalledOnce();
+        expect(client.query).toHaveBeenCalledExactlyOnceWith(statement);
+        expect(client.release).toHaveBeenCalledExactlyOnceWith(undefined);
+        expect(pool.query).not.toHaveBeenCalled();
     });
 
-    test('таймаут з’єднання тричі — 503, операція не виконується', async () => {
+    test.each(transientErrors)(
+        '%s при взятті з’єднання один раз — повтор, запит виконується один раз',
+        async (_label, makeError) => {
+            const client = fakeClient();
+            pool.connect.mockRejectedValueOnce(makeError()).mockResolvedValueOnce(client);
+
+            const result = await queryOnce(statement);
+
+            expect(result).toBe(rows);
+            expect(pool.connect).toHaveBeenCalledTimes(2);
+            expect(client.query).toHaveBeenCalledExactlyOnceWith(statement);
+            expect(client.release).toHaveBeenCalledExactlyOnceWith(undefined);
+        }
+    );
+
+    test('таймаут з’єднання тричі — 503, запит не виконується', async () => {
         pool.connect.mockImplementation(async () => {
             throw new Error('Connection terminated due to connection timeout');
         });
-        const operation = vi.fn();
 
-        const error = await catchError(withTransaction(operation));
+        const error = await catchError(queryOnce(statement));
 
         expectUnavailable(error);
         expect(pool.connect).toHaveBeenCalledTimes(3);
-        expect(operation).not.toHaveBeenCalled();
     });
 
     test('звичайна помилка з’єднання — без повторів, прокидається як є', async () => {
         const failure = withCode('28P01');
         pool.connect.mockRejectedValueOnce(failure);
-        const operation = vi.fn();
 
-        const error = await catchError(withTransaction(operation));
+        const error = await catchError(queryOnce(statement));
 
         expect(error).toBe(failure);
         expect(pool.connect).toHaveBeenCalledOnce();
-        expect(operation).not.toHaveBeenCalled();
     });
+
+    test.each(transientErrors)(
+        '%s під час запиту — 503 без повтору, з’єднання знищується',
+        async (_label, makeError) => {
+            const client = fakeClient();
+            const failure = makeError();
+            client.query.mockRejectedValueOnce(failure);
+            pool.connect.mockResolvedValueOnce(client);
+
+            const error = await catchError(queryOnce(statement));
+
+            expectUnavailable(error);
+            expect(pool.connect).toHaveBeenCalledOnce();
+            expect(client.query).toHaveBeenCalledOnce();
+            expect(client.release).toHaveBeenCalledExactlyOnceWith(failure);
+        }
+    );
+
+    test.each(regularErrors)(
+        '%s під час запиту — без повторів, прокидається як є, з’єднання повертається в пул',
+        async (_label, makeError) => {
+            const client = fakeClient();
+            const failure = makeError();
+            client.query.mockRejectedValueOnce(failure);
+            pool.connect.mockResolvedValueOnce(client);
+
+            const error = await catchError(queryOnce(statement));
+
+            expect(error).toBe(failure);
+            expect(pool.connect).toHaveBeenCalledOnce();
+            expect(client.query).toHaveBeenCalledOnce();
+            expect(client.release).toHaveBeenCalledExactlyOnceWith(undefined);
+        }
+    );
 });

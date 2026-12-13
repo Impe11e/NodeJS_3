@@ -1,9 +1,24 @@
 import type { Grade, GradeFilters, GradeView, Lesson, Subject, User } from './types.js';
 
 export interface GradeStore {
-    insert(grade: Grade): Promise<Grade | undefined>;
     findViewsByStudentId(studentId: string, filters?: GradeFilters): Promise<GradeView[]>;
     averageByStudentId(studentId: string): Promise<number | null>;
+}
+
+export interface GradeCreationContext {
+    lesson: Lesson | undefined;
+    subjectExists: boolean;
+    teacherLeadsSubject: boolean;
+    student: User | undefined;
+}
+
+export interface GradeCreationStore {
+    loadContext(
+        teacherId: string,
+        studentId: string,
+        lessonId: string
+    ): Promise<GradeCreationContext>;
+    insert(grade: Grade): Promise<Grade | undefined>;
 }
 
 export interface LessonLookup {
@@ -16,7 +31,6 @@ export interface SubjectLookup {
 }
 
 export interface UserLookup {
-    requireStudent(id: string): Promise<User>;
     getStudentsByGroupId(groupId: string): Promise<User[]>;
 }
 
@@ -28,10 +42,12 @@ export interface GradeLogger {
 export interface GradeErrors {
     badRequest(message: string): Error;
     forbidden(message: string): Error;
+    notFound(message: string): Error;
     conflict(message: string): Error;
 }
 
 export interface GradeServiceDependencies {
+    creation: GradeCreationStore;
     grades: GradeStore;
     lessons: LessonLookup;
     subjects: SubjectLookup;

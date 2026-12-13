@@ -10,6 +10,7 @@ export interface GradeService {
 }
 
 export function createGradeService({
+    creation,
     grades,
     lessons,
     subjects,
@@ -24,14 +25,23 @@ export function createGradeService({
             if (!Number.isInteger(score) || score < 1 || score > 100) {
                 throw errors.badRequest('Score must be an integer between 1 and 100');
             }
-            const lesson = await lessons.getById(lessonId);
-            await subjects.requireTeacherOfSubject(teacher.id, lesson.subjectId);
-            const student = await users.requireStudent(studentId);
+            const { lesson, subjectExists, teacherLeadsSubject, student } =
+                await creation.loadContext(teacher.id, studentId, lessonId);
+            if (!lesson) throw errors.notFound('Lesson not found');
+            if (!subjectExists) throw errors.notFound('Subject not found');
+            if (!teacherLeadsSubject) {
+                logger.warn(
+                    { teacherId: teacher.id, subjectId: lesson.subjectId },
+                    'Teacher does not lead this subject'
+                );
+                throw errors.forbidden('Teacher does not lead this subject');
+            }
+            if (!student || student.role !== 'STUDENT') throw errors.notFound('Student not found');
             if (student.groupId !== lesson.groupId) {
                 logger.warn({ studentId, lessonId }, 'Student is not in the lesson group');
                 throw errors.forbidden('Student is not in the lesson group');
             }
-            const created = await grades.insert({
+            const created = await creation.insert({
                 id: randomUUID(),
                 studentId,
                 lessonId,

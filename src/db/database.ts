@@ -1,4 +1,4 @@
-import { Pool, type PoolClient, type QueryResultRow } from 'pg';
+import { Pool, type QueryResultRow } from 'pg';
 import { AppError } from '../errors/appError.js';
 import { getLogger } from '../logger/requestContext.js';
 import type { SqlQuery } from './sql.js';
@@ -159,27 +159,28 @@ export async function ping(timeoutMs: number): Promise<void> {
     }
 }
 
-export async function withTransaction<T>(
-    operation: (client: PoolClient) => Promise<T>
-): Promise<T> {
+export async function queryOnce<T extends QueryResultRow>(
+    statement: SqlQuery
+): Promise<{ rows: T[] }> {
+    const startedAt = performance.now();
     const client = await withRetry(() => getPool().connect());
     let brokenConnection: Error | undefined;
     try {
-        await client.query('BEGIN');
-        const result = await operation(client);
-        await client.query('COMMIT');
-        getLogger().debug({}, 'Transaction committed');
+        const result = await client.query<T>(statement);
+        getLogger().debug(
+            {
+                sql: compactSql(statement.text),
+                durationMs: Math.round(performance.now() - startedAt),
+            },
+            'SQL query'
+        );
         return result;
     } catch (error) {
-        try {
-            await client.query('ROLLBACK');
-            getLogger().warn({ err: error }, 'Transaction rolled back');
-        } catch (rollbackError) {
-            brokenConnection =
-                rollbackError instanceof Error ? rollbackError : new Error(String(rollbackError));
-            getLogger().error({ err: brokenConnection }, 'Rollback failed, destroying connection');
+        if (isTransientDatabaseError(error)) {
+            brokenConnection = error instanceof Error ? error : new Error(String(error));
+            throw new DatabaseUnavailableError();
         }
-        throw isTransientDatabaseError(error) ? new DatabaseUnavailableError() : error;
+        throw error;
     } finally {
         client.release(brokenConnection);
     }

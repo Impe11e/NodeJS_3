@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { createGradeService, type GradeService } from '../src/index.js';
-import type { User } from '../src/types.js';
+import type { Subject, User } from '../src/types.js';
 import { createFakes, TestError, type Fakes } from './fakes.js';
 import {
     averages,
@@ -25,10 +25,13 @@ import {
 let fakes: Fakes;
 let gradeService: GradeService;
 
-function setup(users: User[] = [teacher, otherTeacher, student, otherGroupStudent]): void {
+function setup(
+    users: User[] = [teacher, otherTeacher, student, otherGroupStudent],
+    subjects: Subject[] = [subject]
+): void {
     fakes = createFakes({
         lessons: [lesson],
-        subjects: [subject],
+        subjects,
         teaching: [[teacher.id, SUBJECT_ID]],
         users,
     });
@@ -55,12 +58,12 @@ async function expectError(
 }
 
 function expectNothingCalled(): void {
+    expect(fakes.creation.loadCalls).toEqual([]);
+    expect(fakes.creation.insertCalls).toEqual([]);
     expect(fakes.lessons.getByIdCalls).toEqual([]);
     expect(fakes.subjects.getByIdCalls).toEqual([]);
     expect(fakes.subjects.requireTeacherCalls).toEqual([]);
-    expect(fakes.users.requireStudentCalls).toEqual([]);
     expect(fakes.users.groupCalls).toEqual([]);
-    expect(fakes.grades.insertCalls).toEqual([]);
     expect(fakes.grades.findViewsCalls).toEqual([]);
     expect(fakes.grades.averageCalls).toEqual([]);
     expect(fakes.logger.entries).toEqual([]);
@@ -82,10 +85,8 @@ describe('gradeService.create', () => {
 
             const result = await gradeService.create(teacher, student.id, LESSON_ID, score);
 
-            expect(fakes.lessons.getByIdCalls).toEqual([LESSON_ID]);
-            expect(fakes.subjects.requireTeacherCalls).toEqual([[teacher.id, SUBJECT_ID]]);
-            expect(fakes.users.requireStudentCalls).toEqual([student.id]);
-            expect(fakes.grades.insertCalls).toEqual([
+            expect(fakes.creation.loadCalls).toEqual([[teacher.id, student.id, LESSON_ID]]);
+            expect(fakes.creation.insertCalls).toEqual([
                 {
                     id: expect.stringMatching(UUID_RE),
                     studentId: student.id,
@@ -95,7 +96,7 @@ describe('gradeService.create', () => {
                 },
             ]);
             expect(result).toEqual({
-                id: fakes.grades.insertCalls[0].id,
+                id: fakes.creation.insertCalls[0].id,
                 studentId: student.id,
                 lessonId: LESSON_ID,
                 score,
@@ -116,11 +117,22 @@ describe('gradeService.create', () => {
             ]);
         });
 
+        test('інші порти не викликаються — лише завантаження контексту й вставка', async () => {
+            await gradeService.create(teacher, student.id, LESSON_ID, 90);
+
+            expect(fakes.lessons.getByIdCalls).toEqual([]);
+            expect(fakes.subjects.getByIdCalls).toEqual([]);
+            expect(fakes.subjects.requireTeacherCalls).toEqual([]);
+            expect(fakes.users.groupCalls).toEqual([]);
+            expect(fakes.grades.findViewsCalls).toEqual([]);
+            expect(fakes.grades.averageCalls).toEqual([]);
+        });
+
         test('повертає саме те, що повернуло сховище', async () => {
             const result = await gradeService.create(teacher, student.id, LESSON_ID, 77);
 
-            expect(result).toBe(fakes.grades.lastInserted);
-            expect(result).not.toBe(fakes.grades.insertCalls[0]);
+            expect(result).toBe(fakes.creation.lastInserted);
+            expect(result).not.toBe(fakes.creation.insertCalls[0]);
         });
 
         test('id кожної оцінки — UUID і різний для різних оцінок', async () => {
@@ -160,29 +172,63 @@ describe('gradeService.create', () => {
     });
 
     describe('помилки залежностей', () => {
-        test('заняття не знайдено — 404, далі нічого не викликається', async () => {
+        test('заняття не знайдено — 404, вставки немає', async () => {
             await expectError(
                 gradeService.create(teacher, student.id, MISSING_ID, 90),
                 404,
                 'Lesson not found'
             );
 
-            expect(fakes.lessons.getByIdCalls).toEqual([MISSING_ID]);
-            expect(fakes.subjects.requireTeacherCalls).toEqual([]);
-            expect(fakes.users.requireStudentCalls).toEqual([]);
-            expect(fakes.grades.insertCalls).toEqual([]);
+            expect(fakes.creation.loadCalls).toEqual([[teacher.id, student.id, MISSING_ID]]);
+            expect(fakes.creation.insertCalls).toEqual([]);
+            expect(fakes.logger.entries).toEqual([]);
         });
 
-        test('вчитель не веде предмет — 403, далі нічого не викликається', async () => {
+        test('заняття не знайдено має пріоритет над відсутнім студентом', async () => {
+            await expectError(
+                gradeService.create(otherTeacher, MISSING_ID, MISSING_ID, 90),
+                404,
+                'Lesson not found'
+            );
+        });
+
+        test('предмет заняття не знайдено — 404, вставки немає', async () => {
+            setup(undefined, []);
+
+            await expectError(
+                gradeService.create(teacher, student.id, LESSON_ID, 90),
+                404,
+                'Subject not found'
+            );
+
+            expect(fakes.creation.insertCalls).toEqual([]);
+            expect(fakes.logger.entries).toEqual([]);
+        });
+
+        test('вчитель не веде предмет — 403, вставки немає', async () => {
             await expectError(
                 gradeService.create(otherTeacher, student.id, LESSON_ID, 90),
                 403,
                 'Teacher does not lead this subject'
             );
 
-            expect(fakes.subjects.requireTeacherCalls).toEqual([[otherTeacher.id, SUBJECT_ID]]);
-            expect(fakes.users.requireStudentCalls).toEqual([]);
-            expect(fakes.grades.insertCalls).toEqual([]);
+            expect(fakes.creation.loadCalls).toEqual([[otherTeacher.id, student.id, LESSON_ID]]);
+            expect(fakes.creation.insertCalls).toEqual([]);
+            expect(fakes.logger.entries).toEqual([
+                {
+                    level: 'warn',
+                    context: { teacherId: otherTeacher.id, subjectId: SUBJECT_ID },
+                    message: 'Teacher does not lead this subject',
+                },
+            ]);
+        });
+
+        test('вчитель не веде предмет має пріоритет над відсутнім студентом', async () => {
+            await expectError(
+                gradeService.create(otherTeacher, MISSING_ID, LESSON_ID, 90),
+                403,
+                'Teacher does not lead this subject'
+            );
         });
 
         test('студента не знайдено — 404, вставки немає', async () => {
@@ -192,8 +238,31 @@ describe('gradeService.create', () => {
                 'Student not found'
             );
 
-            expect(fakes.users.requireStudentCalls).toEqual([MISSING_ID]);
-            expect(fakes.grades.insertCalls).toEqual([]);
+            expect(fakes.creation.loadCalls).toEqual([[teacher.id, MISSING_ID, LESSON_ID]]);
+            expect(fakes.creation.insertCalls).toEqual([]);
+            expect(fakes.logger.entries).toEqual([]);
+        });
+
+        test('student_id належить не студенту — 404, вставки немає', async () => {
+            await expectError(
+                gradeService.create(teacher, otherTeacher.id, LESSON_ID, 90),
+                404,
+                'Student not found'
+            );
+
+            expect(fakes.creation.insertCalls).toEqual([]);
+            expect(fakes.logger.entries).toEqual([]);
+        });
+
+        test('помилка завантаження контексту прокидається без змін, вставки немає', async () => {
+            const failure = new TestError(503, 'Data source is unavailable');
+            fakes.creation.loadFailure = failure;
+
+            const error = await catchError(gradeService.create(teacher, student.id, LESSON_ID, 90));
+
+            expect(error).toBe(failure);
+            expect(fakes.creation.insertCalls).toEqual([]);
+            expect(fakes.logger.entries).toEqual([]);
         });
     });
 
@@ -205,7 +274,7 @@ describe('gradeService.create', () => {
                 'Student is not in the lesson group'
             );
 
-            expect(fakes.grades.insertCalls).toEqual([]);
+            expect(fakes.creation.insertCalls).toEqual([]);
             expect(fakes.logger.entries).toEqual([
                 {
                     level: 'warn',
@@ -224,9 +293,9 @@ describe('gradeService.create', () => {
                 'Grade for this student and lesson already exists'
             );
 
-            expect(fakes.grades.insertCalls).toHaveLength(2);
-            expect(fakes.grades.grades).toHaveLength(1);
-            expect(fakes.grades.grades[0].score).toBe(90);
+            expect(fakes.creation.insertCalls).toHaveLength(2);
+            expect(fakes.creation.grades).toHaveLength(1);
+            expect(fakes.creation.grades[0].score).toBe(90);
             expect(fakes.logger.entries[1]).toEqual({
                 level: 'warn',
                 context: { studentId: student.id, lessonId: LESSON_ID },
@@ -238,7 +307,7 @@ describe('gradeService.create', () => {
     describe('помилка сховища', () => {
         test('помилка сховища прокидається без змін', async () => {
             const failure = new Error('connection lost');
-            fakes.grades.failure = failure;
+            fakes.creation.insertFailure = failure;
 
             const error = await catchError(gradeService.create(teacher, student.id, LESSON_ID, 90));
 
@@ -248,7 +317,7 @@ describe('gradeService.create', () => {
 
         test('помилка 503 зі сховища прокидається без змін', async () => {
             const failure = new TestError(503, 'Data source is unavailable');
-            fakes.grades.failure = failure;
+            fakes.creation.insertFailure = failure;
 
             const error = await catchError(gradeService.create(teacher, student.id, LESSON_ID, 90));
 
@@ -257,7 +326,7 @@ describe('gradeService.create', () => {
 
         test('помилка БД з кодом прокидається без змін', async () => {
             const failure = Object.assign(new Error('duplicate key'), { code: '23505' });
-            fakes.grades.failure = failure;
+            fakes.creation.insertFailure = failure;
 
             const error = await catchError(gradeService.create(teacher, student.id, LESSON_ID, 90));
 

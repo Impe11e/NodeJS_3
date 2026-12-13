@@ -1,4 +1,6 @@
 import type {
+    GradeCreationContext,
+    GradeCreationStore,
     GradeErrors,
     GradeLogger,
     GradeServiceDependencies,
@@ -22,6 +24,7 @@ export class TestError extends Error {
 export const testErrors: GradeErrors = {
     badRequest: (message) => new TestError(400, message),
     forbidden: (message) => new TestError(403, message),
+    notFound: (message) => new TestError(404, message),
     conflict: (message) => new TestError(409, message),
 };
 
@@ -69,18 +72,10 @@ export class FakeSubjects implements SubjectLookup {
 }
 
 export class FakeUsers implements UserLookup {
-    readonly requireStudentCalls: string[] = [];
     readonly groupCalls: string[] = [];
     failure: Error | undefined;
 
     constructor(private readonly users: User[]) {}
-
-    async requireStudent(id: string): Promise<User> {
-        this.requireStudentCalls.push(id);
-        const user = this.users.find((item) => item.id === id);
-        if (!user || user.role !== 'STUDENT') throw new TestError(404, 'Student not found');
-        return user;
-    }
 
     async getStudentsByGroupId(groupId: string): Promise<User[]> {
         this.groupCalls.push(groupId);
@@ -89,19 +84,48 @@ export class FakeUsers implements UserLookup {
     }
 }
 
-export class FakeGradeStore implements GradeStore {
+export interface FakeData {
+    lessons: Lesson[];
+    subjects: Subject[];
+    teaching: Array<[string, string]>;
+    users: User[];
+}
+
+export class FakeGradeCreation implements GradeCreationStore {
     readonly grades: Grade[] = [];
+    readonly loadCalls: Array<[string, string, string]> = [];
     readonly insertCalls: Grade[] = [];
-    readonly findViewsCalls: Array<[string, GradeFilters | undefined]> = [];
-    readonly averageCalls: string[] = [];
-    readonly views = new Map<string, GradeView[]>();
-    readonly averages = new Map<string, number | null>();
     lastInserted: Grade | undefined;
-    failure: Error | undefined;
+    loadFailure: Error | undefined;
+    insertFailure: Error | undefined;
+
+    constructor(private readonly data: FakeData) {}
+
+    async loadContext(
+        teacherId: string,
+        studentId: string,
+        lessonId: string
+    ): Promise<GradeCreationContext> {
+        this.loadCalls.push([teacherId, studentId, lessonId]);
+        if (this.loadFailure) throw this.loadFailure;
+        const lesson = this.data.lessons.find((item) => item.id === lessonId);
+        return {
+            lesson,
+            subjectExists:
+                lesson !== undefined &&
+                this.data.subjects.some((item) => item.id === lesson.subjectId),
+            teacherLeadsSubject:
+                lesson !== undefined &&
+                this.data.teaching.some(
+                    ([teacher, taught]) => teacher === teacherId && taught === lesson.subjectId
+                ),
+            student: this.data.users.find((item) => item.id === studentId),
+        };
+    }
 
     async insert(grade: Grade): Promise<Grade | undefined> {
         this.insertCalls.push(grade);
-        if (this.failure) throw this.failure;
+        if (this.insertFailure) throw this.insertFailure;
         const exists = this.grades.some(
             (item) => item.studentId === grade.studentId && item.lessonId === grade.lessonId
         );
@@ -110,6 +134,14 @@ export class FakeGradeStore implements GradeStore {
         this.grades.push(this.lastInserted);
         return this.lastInserted;
     }
+}
+
+export class FakeGradeStore implements GradeStore {
+    readonly findViewsCalls: Array<[string, GradeFilters | undefined]> = [];
+    readonly averageCalls: string[] = [];
+    readonly views = new Map<string, GradeView[]>();
+    readonly averages = new Map<string, number | null>();
+    failure: Error | undefined;
 
     async findViewsByStudentId(studentId: string, filters?: GradeFilters): Promise<GradeView[]> {
         this.findViewsCalls.push([studentId, filters]);
@@ -143,6 +175,7 @@ export class FakeLogger implements GradeLogger {
 }
 
 export interface Fakes {
+    creation: FakeGradeCreation;
     grades: FakeGradeStore;
     lessons: FakeLessons;
     subjects: FakeSubjects;
@@ -151,23 +184,20 @@ export interface Fakes {
     dependencies: GradeServiceDependencies;
 }
 
-export function createFakes(data: {
-    lessons: Lesson[];
-    subjects: Subject[];
-    teaching: Array<[string, string]>;
-    users: User[];
-}): Fakes {
+export function createFakes(data: FakeData): Fakes {
+    const creation = new FakeGradeCreation(data);
     const grades = new FakeGradeStore();
     const lessons = new FakeLessons(data.lessons);
     const subjects = new FakeSubjects(data.subjects, data.teaching);
     const users = new FakeUsers(data.users);
     const logger = new FakeLogger();
     return {
+        creation,
         grades,
         lessons,
         subjects,
         users,
         logger,
-        dependencies: { grades, lessons, subjects, users, logger, errors: testErrors },
+        dependencies: { creation, grades, lessons, subjects, users, logger, errors: testErrors },
     };
 }

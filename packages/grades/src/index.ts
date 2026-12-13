@@ -1,6 +1,8 @@
 export { createGradeService } from './grade.service.js';
 export type { GradeService } from './grade.service.js';
 export type {
+    GradeCreationContext,
+    GradeCreationStore,
     GradeErrors,
     GradeLogger,
     GradeServiceDependencies,
