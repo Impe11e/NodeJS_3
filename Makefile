@@ -5,7 +5,8 @@ SLUG := $(shell echo '$(BRANCH)' | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0
 export COMPOSE_PROJECT_NAME := node3-$(SLUG)
 export APP_HOST := $(SLUG).node3.localhost
 export GIT_COMMIT_SHA := $(shell git rev-parse HEAD)
-LOAD_COMPOSE := docker compose -p node3-load -f docker-compose.load.yml
+LOAD_COMPOSE_FILES ?= -f docker-compose.load.yml
+LOAD_COMPOSE := docker compose -p node3-load $(LOAD_COMPOSE_FILES)
 
 # Запуск усіх перевірок якості коду та тестів
 check: install format-check lint build typecheck-tests test

@@ -7,7 +7,15 @@ import { promisify } from 'node:util';
 const mode = process.argv[2] ?? 'run';
 const config = JSON.parse(readFileSync('load/load.config.json', 'utf8'));
 const compose = ['compose', '-p', 'node3-load', '-f', 'docker-compose.load.yml'];
-const profileCompose = [...compose, '-f', 'docker-compose.profile.yml'];
+const profileDbFiles = ['-f', 'docker-compose.load.yml', '-f', 'docker-compose.profile-db.yml'];
+const profileCompose = [
+    'compose',
+    '-p',
+    'node3-load',
+    ...profileDbFiles,
+    '-f',
+    'docker-compose.profile.yml',
+];
 const PROFILES_DIR = 'reports/load/profiles';
 const K6_CONTAINER = 'node3-load-k6';
 const ELAPSED_RE = /running \((?:(\d+)m)?(\d+(?:\.\d+)?)s\)/;
@@ -17,6 +25,13 @@ const CHECKPOINT_RE =
     /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+) UTC .*checkpoint (starting|complete): ?(.*)$/;
 const PG_SNAPSHOT_SQL =
     "SELECT json_build_object('at', now(), 'checkpointer', (SELECT row_to_json(c) FROM pg_stat_checkpointer c), 'wal', (SELECT row_to_json(w) FROM pg_stat_wal w))";
+const STATEMENTS_RESET_SQL =
+    'CREATE EXTENSION IF NOT EXISTS pg_stat_statements; SELECT pg_stat_statements_reset();';
+const STATEMENTS_SQL =
+    "SELECT coalesce(json_agg(s ORDER BY s.total_exec_time DESC), '[]') FROM (SELECT regexp_replace(query, '\\s+', ' ', 'g') AS query, calls, rows, total_exec_time, mean_exec_time, stddev_exec_time, max_exec_time FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND query NOT LIKE '%pg_stat_statements%' AND query NOT LIKE '%pg_stat_wal%') s";
+const WAL_TIMING_SQL =
+    'SELECT row_to_json(w) FROM (SELECT wal_write, wal_sync, wal_write_time, wal_sync_time, (SELECT setting FROM pg_settings WHERE name = $$track_wal_io_timing$$) AS track_wal_io_timing FROM pg_stat_wal) w';
+const WAL_TIMING_FIELDS = ['wal_write', 'wal_sync', 'wal_write_time', 'wal_sync_time'];
 const CHECKPOINTER_FIELDS = [
     'num_timed',
     'num_requested',
@@ -46,8 +61,9 @@ function capture(command, args, input) {
     return result.status === 0 ? result.stdout.trim() : null;
 }
 
-function loadData() {
-    if (run('make', ['load-data']) !== 0) {
+function loadData(files) {
+    const args = files ? ['load-data', `LOAD_COMPOSE_FILES=${files.join(' ')}`] : ['load-data'];
+    if (run('make', args) !== 0) {
         throw new Error('make load-data failed');
     }
     return JSON.parse(readFileSync('reports/load/fixture.json', 'utf8'));
@@ -105,6 +121,66 @@ function summarizeResources(samples) {
         };
     }
     return summary;
+}
+
+function psql(sql) {
+    return capture('docker', [
+        ...compose,
+        'exec',
+        '-T',
+        'db',
+        'psql',
+        '-U',
+        'journal',
+        '-d',
+        'journal_load',
+        '-v',
+        'ON_ERROR_STOP=1',
+        '-tA',
+        '-c',
+        sql,
+    ]);
+}
+
+function psqlAsync(sql) {
+    return execFileAsync('docker', [
+        ...compose,
+        'exec',
+        '-T',
+        'db',
+        'psql',
+        '-U',
+        'journal',
+        '-d',
+        'journal_load',
+        '-v',
+        'ON_ERROR_STOP=1',
+        '-tA',
+        '-c',
+        sql,
+    ]).then(({ stdout }) => stdout.trim());
+}
+
+async function startStatements() {
+    await psqlAsync(STATEMENTS_RESET_SQL);
+    const wal = JSON.parse(await psqlAsync(WAL_TIMING_SQL));
+    return { resetAt: new Date().toISOString(), wal };
+}
+
+function walTiming(before, after) {
+    const delta = {};
+    for (const field of WAL_TIMING_FIELDS) delta[field] = after[field] - before[field];
+    return {
+        ...delta,
+        writeMeanMs: delta.wal_write ? delta.wal_write_time / delta.wal_write : null,
+        syncMeanMs: delta.wal_sync ? delta.wal_sync_time / delta.wal_sync : null,
+    };
+}
+
+function readStatements() {
+    const output = psql(STATEMENTS_SQL);
+    if (output === null) throw new Error('pg_stat_statements is not available');
+    return JSON.parse(output);
 }
 
 function pgSnapshot() {
@@ -185,7 +261,7 @@ function checkpointOverlap(events, windowStart, windowEnd) {
     return { seconds, intervals: overlapping };
 }
 
-async function runK6({ scenario, rate, warmupSeconds, durationSeconds, out }) {
+async function runK6({ scenario, rate, warmupSeconds, durationSeconds, out, statements }) {
     const tracksPostgres = scenario === 'createGrade';
     const logsSince = new Date(Date.now() - 15 * 60 * 1000).toISOString();
     const pgBefore = tracksPostgres ? pgSnapshot() : null;
@@ -226,6 +302,7 @@ async function runK6({ scenario, rate, warmupSeconds, durationSeconds, out }) {
         { stdio: ['ignore', 'pipe', 'inherit'] }
     );
     let elapsed = 0;
+    let statementsStart = null;
     let testStartedAt = null;
     let finished = false;
     let buffer = '';
@@ -239,6 +316,9 @@ async function runK6({ scenario, rate, warmupSeconds, durationSeconds, out }) {
             if (match) {
                 elapsed = Number(match[1] ?? 0) * 60 + Number(match[2]);
                 if (testStartedAt === null) testStartedAt = Date.now() - elapsed * 1000;
+                if (statements && statementsStart === null && elapsed >= warmupSeconds) {
+                    statementsStart = startStatements();
+                }
             }
             if (SUMMARY_RE.test(line)) process.stdout.write(`${line}\n`);
         }
@@ -272,6 +352,19 @@ async function runK6({ scenario, rate, warmupSeconds, durationSeconds, out }) {
         resources: summarizeResources(samples),
         window: { measureStart, measureEnd },
     };
+    if (statements) {
+        if (statementsStart === null) throw new Error('pg_stat_statements was not reset');
+        const start = await statementsStart;
+        const rows = readStatements();
+        const walAfter = JSON.parse(psql(WAL_TIMING_SQL));
+        if (start.wal.track_wal_io_timing !== 'on') throw new Error('track_wal_io_timing is off');
+        measured.statements = {
+            resetAt: start.resetAt,
+            readAt: new Date().toISOString(),
+            rows,
+            wal: walTiming(start.wal, walAfter),
+        };
+    }
     if (!tracksPostgres) return measured;
     const pgAfter = pgSnapshot();
     return {
@@ -514,11 +607,25 @@ function information(fixture, firstResult) {
     };
 }
 
+function checkBaselineDatabase() {
+    const output = psql(
+        "SELECT current_setting('shared_preload_libraries') || '|' || current_setting('track_wal_io_timing')"
+    );
+    if (output === null) throw new Error('cannot read load database settings');
+    const [libraries, walTiming] = output.split('|');
+    if (libraries !== '' || walTiming !== 'off') {
+        throw new Error(
+            `load database runs with profile settings (shared_preload_libraries='${libraries}', track_wal_io_timing=${walTiming}), baseline would not be comparable`
+        );
+    }
+}
+
 async function runLoad() {
     if (!Number.isInteger(config.rate) || config.rate <= 0) {
         throw new Error('load/load.config.json: rate is not set, run make load-calibrate first');
     }
     let fixture = loadData();
+    checkBaselineDatabase();
     const needed = Math.ceil(config.rate * (config.warmupSeconds + config.durationSeconds)) + 2;
     if (config.scenarios.includes('createGrade') && needed > fixture.freePairs.length) {
         throw new Error(
@@ -552,13 +659,16 @@ async function runLoad() {
 
 async function runCalibration() {
     const { scenario, warmupSeconds, durationSeconds, rates } = config.calibration;
+    let fixture = loadData();
+    checkBaselineDatabase();
     const stamp = `${timestamp()}-calibration`;
     const dir = prepare(stamp);
     const startedAt = new Date().toISOString();
     const results = [];
-    let fixture = null;
+    let fresh = true;
     for (const rate of rates) {
-        fixture = loadData();
+        if (!fresh) fixture = loadData();
+        fresh = false;
         const result = await runK6({
             scenario,
             rate,
@@ -658,9 +768,19 @@ function analyzeMetrics(metrics, window) {
         waits.push(metrics.acquisitions[index + 1]);
         queued.push(metrics.acquisitions[index + 2]);
     }
+    const commits = [];
+    for (let index = 0; index < metrics.commits.length; index += 2) {
+        const at = metrics.commits[index];
+        if (at >= from && at <= to) commits.push(metrics.commits[index + 1]);
+    }
     const values = (key) => seconds.map((second) => second[key]);
     return {
         seconds: seconds.length,
+        commits: commits.length,
+        commitP50Ms: percentile(commits, 50),
+        commitP95Ms: percentile(commits, 95),
+        commitP99Ms: percentile(commits, 99),
+        commitMaxMs: largest(commits),
         eluMedian: seconds.length ? median(values('elu')) : null,
         eluMax: seconds.length ? Math.max(...values('elu')) : null,
         delayP99MedianMs: seconds.length ? median(values('delayP99Ms')) : null,
@@ -748,13 +868,13 @@ function writeProfileReport(dir, info, results) {
         '',
         "## Event loop і пам'ять",
         '',
-        '| Сценарій | ELU, медіана | ELU, max | Затримка event loop p99, мс (медіана по секундах) | Затримка max, мс | RSS max, МіБ | Heap max, МіБ | p50 / p95 / p99 з профайлером, мс |',
-        '| --- | --- | --- | --- | --- | --- | --- | --- |'
+        '| Сценарій | ELU, медіана | ELU, max | Затримка event loop p99, мс (медіана по секундах) | Затримка max, мс | RSS max, МіБ | Heap max, МіБ | p50 / p95 / p99 з профайлером, мс | Пропуски прогріву / виміру |',
+        '| --- | --- | --- | --- | --- | --- | --- | --- | --- |'
     );
     for (const result of results) {
         const metrics = result.metrics;
         lines.push(
-            `| ${result.scenario} | ${fixed(metrics.eluMedian)} | ${fixed(metrics.eluMax)} | ${fixed(metrics.delayP99MedianMs)} | ${fixed(metrics.delayMaxMs)} | ${fixed(metrics.rssMaxMiB, 0)} | ${fixed(metrics.heapMaxMiB, 0)} | ${ms(result.p50)} / ${ms(result.p95)} / ${ms(result.p99)} |`
+            `| ${result.scenario} | ${fixed(metrics.eluMedian)} | ${fixed(metrics.eluMax)} | ${fixed(metrics.delayP99MedianMs)} | ${fixed(metrics.delayMaxMs)} | ${fixed(metrics.rssMaxMiB, 0)} | ${fixed(metrics.heapMaxMiB, 0)} | ${ms(result.p50)} / ${ms(result.p95)} / ${ms(result.p99)} | ${result.droppedWarmup} / ${result.droppedMeasure} |`
         );
     }
     lines.push(
@@ -784,6 +904,43 @@ function writeProfileReport(dir, info, results) {
         );
     }
     lines.push(
+        '## Коміт',
+        '',
+        "Застосунок: час client.query('COMMIT') від виклику до відповіді, разом із мережею і затримкою event loop. Postgres: pg_stat_wal за вікно виміру з track_wal_io_timing - скільки разів і як довго WAL писався й скидався на диск (fdatasync), включно з фоновими процесами.",
+        '',
+        '| Сценарій | Комітів | Застосунок p50 / p95 / p99, мс | Застосунок max, мс | wal_write | wal_write, середнє мс | wal_sync | wal_sync, середнє мс | wal_sync сумарно, мс |',
+        '| --- | --- | --- | --- | --- | --- | --- | --- | --- |'
+    );
+    for (const result of results) {
+        const metrics = result.metrics;
+        const wal = result.statements.wal;
+        lines.push(
+            `| ${result.scenario} | ${metrics.commits} | ${fixed(metrics.commitP50Ms)} / ${fixed(metrics.commitP95Ms)} / ${fixed(metrics.commitP99Ms)} | ${fixed(metrics.commitMaxMs)} | ${wal.wal_write} | ${fixed(wal.writeMeanMs, 3)} | ${wal.wal_sync} | ${fixed(wal.syncMeanMs, 3)} | ${fixed(wal.wal_sync_time, 0)} |`
+        );
+    }
+    lines.push(
+        '',
+        '## pg_stat_statements',
+        '',
+        'Скидається на початку виміру, читається після завершення k6. Час - виконання запиту в Postgres, без мережі й очікування пулу; для COMMIT сам коміт (скидання WAL) сюди не входить. Топ-10 за сумарним часом.',
+        ''
+    );
+    for (const result of results) {
+        lines.push(
+            `### ${result.scenario}`,
+            '',
+            '| Запит | Викликів | Сумарно, мс | Середнє, мс | stddev, мс | max, мс | Рядків |',
+            '| --- | --- | --- | --- | --- | --- | --- |'
+        );
+        for (const row of result.statements.rows.slice(0, 10)) {
+            const query = row.query.length > 120 ? `${row.query.slice(0, 117)}...` : row.query;
+            lines.push(
+                `| \`${query.replace(/\|/g, '\\|')}\` | ${row.calls} | ${fixed(row.total_exec_time, 0)} | ${fixed(row.mean_exec_time, 3)} | ${fixed(row.stddev_exec_time, 3)} | ${fixed(row.max_exec_time, 2)} | ${row.rows} |`
+            );
+        }
+        lines.push('');
+    }
+    lines.push(
         '## Файли',
         '',
         '- `<сценарій>.cpuprofile` - відкривається в Chrome DevTools (Performance → Load profile) або speedscope;',
@@ -801,7 +958,7 @@ async function runProfile() {
     if (!Number.isInteger(config.rate) || config.rate <= 0) {
         throw new Error('load/load.config.json: rate is not set, run make load-calibrate first');
     }
-    let fixture = loadData();
+    let fixture = loadData(profileDbFiles);
     const needed = Math.ceil(config.rate * (config.warmupSeconds + config.durationSeconds)) + 2;
     if (config.scenarios.includes('createGrade') && needed > fixture.freePairs.length) {
         throw new Error(
@@ -816,7 +973,7 @@ async function runProfile() {
     const results = [];
     let fresh = true;
     for (const scenario of config.scenarios) {
-        if (!fresh) fixture = loadData();
+        if (!fresh) fixture = loadData(profileDbFiles);
         fresh = false;
         const name = `${stamp}-${scenario}`;
         startProfiledApp(name);
@@ -828,6 +985,7 @@ async function runProfile() {
                 warmupSeconds: config.warmupSeconds,
                 durationSeconds: config.durationSeconds,
                 out: `${stamp}/${scenario}.json`,
+                statements: true,
             });
         } finally {
             stopProfiledApp(name);
@@ -843,7 +1001,7 @@ async function runProfile() {
             metrics: analyzeMetrics(metrics, result.window),
         });
     }
-    loadData();
+    loadData(profileDbFiles);
     runExplain(dir);
     const info = { ...information(fixture, results[0]), startedAt };
     writeProfileReport(dir, info, results);

@@ -12,6 +12,7 @@ const clock = {
 };
 const pools = new Set();
 const acquisitions = [];
+const commits = [];
 const seconds = [];
 const delay = monitorEventLoopDelay({ resolution: 1 });
 delay.enable();
@@ -41,6 +42,21 @@ pg.Pool.prototype.connect = function connect(callback) {
             throw error;
         }
     );
+};
+
+const originalQuery = pg.Client.prototype.query;
+pg.Client.prototype.query = function query(config, ...rest) {
+    const text = typeof config === 'string' ? config : config?.text;
+    const result = originalQuery.call(this, config, ...rest);
+    if (text === 'COMMIT' && typeof result?.then === 'function') {
+        const at = Date.now();
+        const startedAt = performance.now();
+        result.then(
+            () => commits.push(at, performance.now() - startedAt),
+            () => undefined
+        );
+    }
+    return result;
 };
 
 function poolState() {
@@ -82,5 +98,5 @@ setInterval(() => {
 
 process.on('exit', () => {
     if (!output) return;
-    writeFileSync(output, JSON.stringify({ clock, seconds, acquisitions }));
+    writeFileSync(output, JSON.stringify({ clock, seconds, acquisitions, commits }));
 });
