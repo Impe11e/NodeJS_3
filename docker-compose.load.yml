@@ -31,5 +31,12 @@ services:
             db:
                 condition: service_healthy
 
+    k6:
+        image: grafana/k6:2.4.0
+        profiles: ['k6']
+        volumes:
+            - ./load/k6:/scripts:ro
+            - ./reports/load:/reports
+
 volumes:
     db-data:

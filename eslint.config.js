@@ -30,6 +30,13 @@ export default [
         },
     },
 
+    {
+        files: ['load/k6/**/*.js'],
+        languageOptions: {
+            globals: { __ENV: 'readonly', open: 'readonly' },
+        },
+    },
+
     // TypeScript-файли
     ...tseslint.configs.recommended.map((config) => ({
         ...config,
