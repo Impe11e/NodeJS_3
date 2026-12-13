@@ -1,4 +1,4 @@
-.PHONY: check test mutation lint format-check build typecheck-tests smoke-test clean install proxy-up proxy-down up down logs db-port url
+.PHONY: check test mutation lint format-check build typecheck-tests smoke-test clean install proxy-up proxy-down up down logs db-port url load-data load-down
 
 BRANCH := $(shell git rev-parse --abbrev-ref HEAD)
 SLUG := $(shell echo '$(BRANCH)' | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$$//' | cut -c1-40)
@@ -70,3 +70,9 @@ url:
 load-data:
 	$(LOAD_COMPOSE) up -d --build --wait app
 	$(LOAD_COMPOSE) exec -T db psql -U journal -d journal_load -v ON_ERROR_STOP=1 < load/generate-data.sql
+	mkdir -p reports/load
+	$(LOAD_COMPOSE) exec -T db psql -U journal -d journal_load -v ON_ERROR_STOP=1 -tAq < load/export-fixture.sql > reports/load/fixture.json.tmp
+	mv reports/load/fixture.json.tmp reports/load/fixture.json
+
+load-down:
+	$(LOAD_COMPOSE) down
