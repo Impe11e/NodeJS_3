@@ -70,13 +70,6 @@ function mapGrade(row: GradeRow): Grade {
 }
 
 export const gradeRepository = {
-    async findByStudentId(studentId: string): Promise<Grade[]> {
-        const result = await query<GradeRow>(
-            sql`SELECT id, student_id, lesson_id, score, created_at
-                FROM grades WHERE student_id = ${studentId} ORDER BY created_at, id`
-        );
-        return result.rows.map(mapGrade);
-    },
     async averageByStudentId(studentId: string): Promise<number | null> {
         const result = await query<{ average_score: string | null }>(
             sql`SELECT ROUND(AVG(score)::numeric, 2)::text AS average_score
