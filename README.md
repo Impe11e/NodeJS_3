@@ -182,7 +182,9 @@ node3/
 │   │   └── prompts.md
 │   ├── lab3/
 │   │   └── prompts.md
-│   └── lab4/
+│   ├── lab4/
+│   │   └── prompts.md
+│   └── lab5/
 │       └── prompts.md
 ├── db/                         # База даних: міграції та скрипти
 │   ├── migrations/
