@@ -74,7 +74,7 @@
     `test:all`, `test:integration` і `test:e2e` потребують Docker: `scripts/run-tests.mjs` піднімає оточення з `docker-compose.test.yml` і видаляє його після тестів.
 
 - **Мутаційне тестування (`npm run test:mutation`, обгортка `make mutation`):**
-  Stryker мутує `src/services/grades.service.ts`, мутантів вбивають unit-тести. Звіт — у `reports/mutation/`, класифікація вижилих — у `docs/mutation-report.md`. Mutation score нижче 80 % — команда завершується з помилкою.
+  Stryker мутує бібліотеку `packages/grades/src/**`, мутантів вбивають її тести (`packages/grades/tests`). Звіт — у `reports/mutation/`, класифікація вижилих — у `docs/mutation-report.md`. Mutation score нижче 80 % — команда завершується з помилкою.
 
     ```bash
     npm run test:mutation   # або make mutation
