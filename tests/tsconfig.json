@@ -4,5 +4,6 @@
         "rootDir": "..",
         "noEmit": true
     },
-    "include": ["**/*.ts", "../src/**/*.ts"]
+    "include": ["**/*.ts", "../src/**/*.ts", "../packages/grades/**/*.ts"],
+    "exclude": ["../packages/grades/dist"]
 }

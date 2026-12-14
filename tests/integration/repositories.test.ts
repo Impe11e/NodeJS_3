@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { beforeEach, describe, expect, test } from 'vitest';
-import { withTransaction } from '../../src/db/database.js';
 import { gradeRepository } from '../../src/repositories/grades.repository.js';
 import { userRepository } from '../../src/repositories/users.repository.js';
 import { countGrades, testPool } from '../helpers/db.js';
@@ -28,7 +27,7 @@ describe('gradeRepository.insert', () => {
             createdAt: '2026-10-12T12:00:00.000Z',
         };
 
-        const created = await withTransaction((client) => gradeRepository.insert(client, grade));
+        const created = await gradeRepository.insert(grade);
 
         expect(created).toEqual(grade);
         expect(await countGrades()).toBe(1);
@@ -42,19 +41,164 @@ describe('gradeRepository.insert', () => {
             '2026-10-12T12:00:00.000Z'
         );
 
-        const created = await withTransaction((client) =>
-            gradeRepository.insert(client, {
-                id: randomUUID(),
-                studentId: world.student.id,
-                lessonId: world.lessonId,
-                score: 99,
-                createdAt: '2026-10-12T13:00:00.000Z',
-            })
-        );
+        const created = await gradeRepository.insert({
+            id: randomUUID(),
+            studentId: world.student.id,
+            lessonId: world.lessonId,
+            score: 99,
+            createdAt: '2026-10-12T13:00:00.000Z',
+        });
 
         expect(created).toBeUndefined();
         const rows = await testPool.query('SELECT id, score FROM grades');
         expect(rows.rows).toEqual([{ id: firstId, score: 70 }]);
+    });
+});
+
+describe('gradeRepository.findCreationContext', () => {
+    function expectedLesson() {
+        return {
+            id: world.lessonId,
+            groupId: world.groupId,
+            subjectId: world.subjectId,
+            date: world.lessonDate,
+        };
+    }
+
+    function expectedStudent() {
+        return {
+            id: world.student.id,
+            name: world.student.name,
+            role: 'STUDENT',
+            groupId: world.groupId,
+        };
+    }
+
+    test('усе знайдено — заняття, предмет, вчитель веде предмет, студент', async () => {
+        const context = await gradeRepository.findCreationContext(
+            world.teacher.id,
+            world.student.id,
+            world.lessonId
+        );
+
+        expect(context).toEqual({
+            lesson: expectedLesson(),
+            subjectExists: true,
+            teacherLeadsSubject: true,
+            student: expectedStudent(),
+        });
+    });
+
+    test('заняття немає — lesson undefined, предмета й вчителя немає, студент знайдений', async () => {
+        const context = await gradeRepository.findCreationContext(
+            world.teacher.id,
+            world.student.id,
+            randomUUID()
+        );
+
+        expect(context).toEqual({
+            lesson: undefined,
+            subjectExists: false,
+            teacherLeadsSubject: false,
+            student: expectedStudent(),
+        });
+    });
+
+    test('вчитель не веде предмет заняття — teacherLeadsSubject false', async () => {
+        const context = await gradeRepository.findCreationContext(
+            world.otherTeacher.id,
+            world.student.id,
+            world.lessonId
+        );
+
+        expect(context).toEqual({
+            lesson: expectedLesson(),
+            subjectExists: true,
+            teacherLeadsSubject: false,
+            student: expectedStudent(),
+        });
+    });
+
+    test('невідомий вчитель — teacherLeadsSubject false', async () => {
+        const context = await gradeRepository.findCreationContext(
+            randomUUID(),
+            world.student.id,
+            world.lessonId
+        );
+
+        expect(context.teacherLeadsSubject).toBe(false);
+        expect(context.lesson).toEqual(expectedLesson());
+    });
+
+    test('студента немає — student undefined, решта знайдена', async () => {
+        const context = await gradeRepository.findCreationContext(
+            world.teacher.id,
+            randomUUID(),
+            world.lessonId
+        );
+
+        expect(context).toEqual({
+            lesson: expectedLesson(),
+            subjectExists: true,
+            teacherLeadsSubject: true,
+            student: undefined,
+        });
+    });
+
+    test('student_id належить вчителю — повертається користувач з роллю TEACHER', async () => {
+        const context = await gradeRepository.findCreationContext(
+            world.teacher.id,
+            world.otherTeacher.id,
+            world.lessonId
+        );
+
+        expect(context.student).toEqual({
+            id: world.otherTeacher.id,
+            name: world.otherTeacher.name,
+            role: 'TEACHER',
+            groupId: null,
+        });
+    });
+
+    test('студент з іншої групи — повертається з його групою', async () => {
+        const context = await gradeRepository.findCreationContext(
+            world.teacher.id,
+            world.outsider.id,
+            world.lessonId
+        );
+
+        expect(context.student).toEqual({
+            id: world.outsider.id,
+            name: world.outsider.name,
+            role: 'STUDENT',
+            groupId: world.otherGroupId,
+        });
+        expect(context.lesson?.groupId).toBe(world.groupId);
+    });
+
+    test('нічого не знайдено — один рядок з порожнім контекстом', async () => {
+        const context = await gradeRepository.findCreationContext(
+            randomUUID(),
+            randomUUID(),
+            randomUUID()
+        );
+
+        expect(context).toEqual({
+            lesson: undefined,
+            subjectExists: false,
+            teacherLeadsSubject: false,
+            student: undefined,
+        });
+    });
+
+    test('нічого не змінює в БД', async () => {
+        await gradeRepository.findCreationContext(
+            world.teacher.id,
+            world.student.id,
+            world.lessonId
+        );
+
+        expect(await countGrades()).toBe(0);
     });
 });
 

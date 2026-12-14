@@ -30,6 +30,13 @@ export default [
         },
     },
 
+    {
+        files: ['load/k6/**/*.js'],
+        languageOptions: {
+            globals: { __ENV: 'readonly', open: 'readonly' },
+        },
+    },
+
     // TypeScript-файли
     ...tseslint.configs.recommended.map((config) => ({
         ...config,
@@ -54,6 +61,19 @@ export default [
         files: ['src/routes/**/*.ts'],
         rules: {
             'no-restricted-imports': ['error', { patterns: ['**/repositories/**'] }],
+        },
+    },
+
+    {
+        files: ['packages/grades/**/*.ts'],
+        rules: {
+            'no-restricted-imports': [
+                'error',
+                {
+                    paths: ['pg', 'fastify', 'pino', 'dotenv'],
+                    patterns: ['pg-*', '@fastify/*', 'pino-*', '../../*', '@journal/*'],
+                },
+            ],
         },
     },
 

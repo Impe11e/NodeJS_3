@@ -1,13 +1,17 @@
+import type { GradeService } from '@journal/grades';
 import type { FastifyPluginAsync } from 'fastify';
 import { authenticateUser } from '../middleware/authenticateUserHook.js';
-import { gradeService } from '../services/grades.service.js';
 import { lessonParamsSchema } from '../schemas/grades.schema.js';
 
 interface LessonParams {
     lessonId: string;
 }
 
-const lessonsRoutes: FastifyPluginAsync = async (app) => {
+interface LessonsRoutesOptions {
+    gradeService: GradeService;
+}
+
+const lessonsRoutes: FastifyPluginAsync<LessonsRoutesOptions> = async (app, { gradeService }) => {
     app.addHook('onRequest', authenticateUser);
 
     app.get<{ Params: LessonParams }>(

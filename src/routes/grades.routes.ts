@@ -1,6 +1,6 @@
+import type { GradeService } from '@journal/grades';
 import type { FastifyPluginAsync } from 'fastify';
 import { authenticateUser } from '../middleware/authenticateUserHook.js';
-import { gradeService } from '../services/grades.service.js';
 import { createGradeSchema, listGradesSchema } from '../schemas/grades.schema.js';
 
 interface CreateGradeBody {
@@ -14,7 +14,11 @@ interface GradeQuery {
     lesson_id?: string;
 }
 
-const gradesRoutes: FastifyPluginAsync = async (app) => {
+interface GradesRoutesOptions {
+    gradeService: GradeService;
+}
+
+const gradesRoutes: FastifyPluginAsync<GradesRoutesOptions> = async (app, { gradeService }) => {
     app.addHook('onRequest', authenticateUser);
 
     app.post<{ Body: CreateGradeBody }>(

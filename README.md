@@ -12,6 +12,7 @@
 - Traefik - reverse proxy, маршрутизація за hostname
 - Vitest — тести та покриття
 - Stryker — мутаційне тестування
+- k6 — навантажувальне тестування
 - ESLint — лінтер
 - Prettier — форматер
 - Husky + lint-staged — git hooks
@@ -29,6 +30,10 @@
     - `src/services/` — централізована бізнес-логіка застосунку та перевірка правил доступу.
     - `src/repositories/` — шар доступу до даних (PostgreSQL).
 - **Ізоляція шарів:** Шар `routes` викликає тільки відповідний `service`, а `service` звертається до `repository`. Прямий доступ з контролерів до баз даних заборонений.
+- **Модуль оцінок - окрема бібліотека** `packages/grades` (`@journal/grades`, npm workspace) з DI через інтерфейси ([ADR-0012](./docs/adr/0012-extract-grades-module-with-di.md)):
+    - бібліотека містить бізнес-логіку оцінок (`createGradeService(deps)`) і типізований публічний контракт: доменні типи та порти - доступ до даних, логер, помилки;
+    - бібліотека не знає про `pg`, Fastify і логер застосунку: у її `package.json` немає залежностей, назовні відкрито лише `.` (`exports`), а ESLint забороняє в ній імпорти `pg`, `fastify`, `pino`, `dotenv` і будь-що поза пакетом;
+    - реалізації портів на pg передає застосунок у [`src/grades.module.ts`](./src/grades.module.ts) (composition root).
 
 ## Запуск та перевірка
 
@@ -104,11 +109,26 @@ npm test                    # unit + smoke, без Docker
 npm run test:integration    # інтеграційні з реальним PostgreSQL
 npm run test:e2e            # сценарій через HTTP до контейнера застосунку
 npm run test:all            # unit + integration з покриттям, потім e2e (або make test)
-npm run test:mutation       # Stryker для grades.service.ts, поріг 80 % (або make mutation)
+npm run test:mutation       # Stryker для packages/grades, поріг 80 % (або make mutation)
 npm run typecheck:tests     # перевірка типів у тестах
 ```
 
-`test:integration`, `test:e2e` і `test:all` потребують Docker: [`scripts/run-tests.mjs`](./scripts/run-tests.mjs) піднімає оточення з [`docker-compose.test.yml`](./docker-compose.test.yml), запускає тести й завжди його прибирає. Звіт мутацій — [docs/mutation-report.md](./docs/mutation-report.md).
+Unit-тести включають тести бібліотеки `packages/grades/tests` (з фейками портів, без БД). `test:integration`, `test:e2e` і `test:all` потребують Docker: [`scripts/run-tests.mjs`](./scripts/run-tests.mjs) піднімає оточення з [`docker-compose.test.yml`](./docker-compose.test.yml), запускає тести й завжди його прибирає. Звіт мутацій - [docs/mutation-report.md](./docs/mutation-report.md).
+
+## Навантаження і профілювання
+
+Методика - [spec.md §8](./spec.md), інструменти - [ADR-0011](./docs/adr/0011-load-testing-and-profiling-tools.md), результати - [docs/performance-report.md](./docs/performance-report.md).
+
+Потрібен лише Docker (k6 запускається в контейнері). Перед замірами варто перевести машину в режим живлення `performance` (`powerprofilesctl set performance`): режим живлення - змінна, що впливає на CPU, тому порівнюються лише прогони в `performance` (режим пишеться у звіт).
+
+| Команда               | Що робить                                                                                                                                          |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `make load-calibrate` | Сходинки швидкості для сценарію `mixed`: знаходить межу без помилок і пропущених ітерацій                                                          |
+| `make load`           | Навантаження з фіксованою швидкістю з `load/load.config.json` (R = 840), 3 повтори всіх сценаріїв: p50/p95/p99, CPU, RAM, розкид, SHA з `/version` |
+| `make profile`        | Той самий прогін із профайлером: CPU-профіль, event loop, пул з'єднань, `pg_stat_statements`, WAL, `EXPLAIN (ANALYZE, BUFFERS)`                    |
+| `make load-down`      | Зупинити контейнери навантаження                                                                                                                   |
+
+Окреме оточення (`docker-compose.load.yml`, проєкт `node3-load`, БД `journal_load`) не чіпає БД гілки. Дані перестворюються перед кожним прогоном ([`load/generate-data.sql`](./load/generate-data.sql)). Звіти пишуться в `reports/load/<дата>/` (не в git).
 
 ## CI/CD і staging
 
@@ -160,7 +180,11 @@ node3/
 │   │   └── prompts.md          # Логи та промпти взаємодії з ШІ
 │   ├── lab2/
 │   │   └── prompts.md
-│   └── lab3/
+│   ├── lab3/
+│   │   └── prompts.md
+│   ├── lab4/
+│   │   └── prompts.md
+│   └── lab5/
 │       └── prompts.md
 ├── db/                         # База даних: міграції та скрипти
 │   ├── migrations/
@@ -183,17 +207,44 @@ node3/
 │   │   ├── 0007-use-docker-compose-for-test-environment.md
 │   │   ├── 0008-migration-runner-and-steps.md
 │   │   ├── 0009-use-github-actions-for-ci.md
-│   │   └── 0010-staging-on-render-with-neon.md
+│   │   ├── 0010-staging-on-render-with-neon.md
+│   │   ├── 0011-load-testing-and-profiling-tools.md
+│   │   └── 0012-extract-grades-module-with-di.md
 │   ├── diagrams/               # Архітектурні діаграми
 │   │   └── er/
 │   │       └── ER_Nodejs3.drawio.png
 │   ├── api.md                  # Документація API ендпоінтів
-│   └── mutation-report.md      # Звіт мутаційного тестування з класифікацією вижилих мутантів
+│   ├── mutation-report.md      # Звіт мутаційного тестування
+│   └── performance-report.md   # Звіт про продуктивність: базова лінія, профіль, вузькі місця, до/після
+├── load/                       # Навантаження і профілювання
+│   ├── k6/
+│   │   └── scenarios.js        # Сценарії k6: mixed і окремі ендпоінти, фіксована швидкість
+│   ├── profiler/
+│   │   └── preload.mjs         # Метрики event loop, пам'яті й пулу з'єднань для make profile
+│   ├── explain-create-grade.sql # EXPLAIN (ANALYZE, BUFFERS) запитів POST /grades
+│   ├── explain-reads.sql       # EXPLAIN (ANALYZE, BUFFERS) головних запитів читань
+│   ├── export-fixture.sql      # Id студентів, вчителів, занять і вільних пар для k6
+│   ├── generate-data.sql       # Детерміновані дані навантаження (лише БД journal_load)
+│   └── load.config.json        # Швидкість, прогрів, вимір, повтори, seed, сходинки калібрування
+├── packages/
+│   └── grades/                 # Бібліотека модуля оцінок @journal/grades (npm workspace, DI)
+│       ├── src/
+│       │   ├── grade.service.ts # createGradeService(deps): бізнес-логіка оцінок
+│       │   ├── index.ts        # Публічний контракт бібліотеки
+│       │   ├── ports.ts        # Інтерфейси залежностей: сховища, пошук, логер, помилки
+│       │   └── types.ts        # Доменні типи бібліотеки
+│       ├── tests/
+│       │   ├── fakes.ts        # Фейкові реалізації портів
+│       │   ├── fixtures.ts     # Тестові дані
+│       │   └── grade.service.test.ts # Тести бібліотеки без БД
+│       ├── package.json        # Без залежностей; exports лише "."
+│       └── tsconfig.json
 ├── scripts/
+│   ├── run-load.mjs            # make load / load-calibrate / profile: дані, k6, docker stats, звіти
 │   └── run-tests.mjs           # Тестове оточення в Docker: БД, міграція, тести, застосунок для E2E, прибирання
 ├── src/                        # Вихідний код бекенду (TypeScript)
 │   ├── db/
-│   │   ├── database.ts         # Пул PostgreSQL: initDatabase, query, withTransaction, ретраї, ping
+│   │   ├── database.ts         # Пул PostgreSQL: initDatabase, query, queryOnce, ретраї, ping
 │   │   ├── migrator.ts         # Раннер міграцій: schema_migrations, advisory lock, кроки schema / data / indexes
 │   │   ├── runMigrations.ts    # CLI усіх кроків міграцій (db:migrate)
 │   │   ├── runSqlFile.ts       # Утиліта для виконання SQL-файлів (db:seed, db:clear)
@@ -217,8 +268,7 @@ node3/
 │   ├── schemas/                # Схеми валідації вхідних даних (Fastify schemas)
 │   │   ├── grades.schema.ts
 │   │   └── uuid.schema.ts      # Канонічний шаблон UUID для id у тілі, path і query
-│   ├── services/               # Бізнес-логіка та оркестрація
-│   │   ├── grades.service.ts
+│   ├── services/               # Бізнес-логіка та оркестрація (логіка оцінок - у packages/grades)
 │   │   ├── health.service.ts
 │   │   ├── lessons.service.ts
 │   │   ├── subjects.service.ts
@@ -226,6 +276,7 @@ node3/
 │   ├── types/
 │   │   └── domain.ts           # Доменні типи та інтерфейси TypeScript
 │   ├── app.ts                  # Ініціалізація та конфігурація Fastify
+│   ├── grades.module.ts        # Composition root: збирає @journal/grades з реалізаціями на pg
 │   └── server.ts               # Точка входу (запуск HTTP-сервера)
 ├── tests/                      # Тести (Vitest), не входять у збірку dist
 │   ├── e2e/
@@ -248,10 +299,7 @@ node3/
 │   ├── smoke/
 │   │   └── app.smoke.test.ts   # Smoke-тест (GET /version)
 │   ├── unit/
-│   │   ├── fixtures/
-│   │   │   └── grades.fixtures.ts  # Тестові дані для unit-тестів GradeService
-│   │   ├── database.test.ts    # Ретраї та 503 у db/database.ts (pg замокано)
-│   │   └── grades.service.test.ts  # GradeService із замоканими залежностями
+│   │   └── database.test.ts    # Ретраї та 503 у db/database.ts (pg замокано)
 │   └── tsconfig.json           # Перевірка типів тестів (npm run typecheck:tests)
 ├── standards/                  # Стандарти розробки та чеклисти
 │   ├── adr_format.md
@@ -266,6 +314,9 @@ node3/
 ├── .prettierrc                 # Налаштування форматування Prettier
 ├── audit.md                    # Звіт з архітектурного аудиту
 ├── commitlint.config.js        # Правила conventional commits для commitlint
+├── docker-compose.load.yml     # Оточення навантаження: app, db journal_load, k6 (проєкт node3-load)
+├── docker-compose.profile.yml  # Застосунок із профайлером для make profile
+├── docker-compose.profile-db.yml # Postgres із pg_stat_statements і track_wal_io_timing, лише для make profile
 ├── docker-compose.proxy.yml    # Спільний Traefik-проксі для всіх гілок (порт 80)
 ├── docker-compose.test.yml     # Тестове оточення: db на tmpfs і app для E2E, без Traefik
 ├── docker-compose.yml          # Оточення гілки: db, migrate, seed, app
@@ -287,6 +338,7 @@ node3/
 - [docs/api.md - документація API](./docs/api.md)
 - [docs/adr - архітектурні рішення](./docs/adr/)
 - [docs/mutation-report.md - звіт мутаційного тестування](./docs/mutation-report.md)
+- [docs/performance-report.md - звіт про продуктивність](./docs/performance-report.md)
 - [docs/diagrams - діаграми](./docs/diagrams/)
 - [audit.md - звіт з архітектурного аудиту](./audit.md)
 - [standards - стандарти розробки](./standards/)

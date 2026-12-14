@@ -24,25 +24,4 @@ export interface Lesson {
     date: string;
 }
 
-export interface Grade {
-    id: string;
-    studentId: string;
-    lessonId: string;
-    score: number;
-    createdAt: string;
-}
-
-export interface GradeView {
-    grade_id: string;
-    score: number;
-    created_at: string;
-    lesson_date: string;
-    subject_name: string;
-}
-
-export interface LessonRoster {
-    lesson_id: string;
-    date: string;
-    subject_name: string;
-    students: Array<{ student_id: string; student_name: string }>;
-}
+export type { Grade, GradeView, LessonRoster } from '@journal/grades';

@@ -1,7 +1,7 @@
-import { query } from '../db/database.js';
+import type { GradeCreationContext } from '@journal/grades';
+import { query, queryOnce } from '../db/database.js';
 import { sql } from '../db/sql.js';
-import type { PoolClient } from 'pg';
-import type { Grade, GradeView } from '../types/domain.js';
+import type { Grade, GradeView, User } from '../types/domain.js';
 
 interface GradeRow {
     id: string;
@@ -21,6 +21,44 @@ interface GradeWithDetailsRow {
     subject_name: string;
 }
 
+interface CreationContextRow {
+    lesson_id: string | null;
+    lesson_group_id: string | null;
+    lesson_subject_id: string | null;
+    lesson_date: string | null;
+    subject_exists: boolean;
+    teacher_leads_subject: boolean;
+    student_id: string | null;
+    student_name: string | null;
+    student_role: User['role'] | null;
+    student_group_id: string | null;
+}
+
+function mapCreationContext(row: CreationContextRow): GradeCreationContext {
+    return {
+        lesson:
+            row.lesson_id === null
+                ? undefined
+                : {
+                      id: row.lesson_id,
+                      groupId: row.lesson_group_id as string,
+                      subjectId: row.lesson_subject_id as string,
+                      date: new Date(row.lesson_date as string).toISOString(),
+                  },
+        subjectExists: row.subject_exists,
+        teacherLeadsSubject: row.teacher_leads_subject,
+        student:
+            row.student_id === null
+                ? undefined
+                : {
+                      id: row.student_id,
+                      name: row.student_name as string,
+                      role: row.student_role as User['role'],
+                      groupId: row.student_group_id,
+                  },
+    };
+}
+
 function mapGrade(row: GradeRow): Grade {
     return {
         id: row.id,
@@ -32,13 +70,6 @@ function mapGrade(row: GradeRow): Grade {
 }
 
 export const gradeRepository = {
-    async findByStudentId(studentId: string): Promise<Grade[]> {
-        const result = await query<GradeRow>(
-            sql`SELECT id, student_id, lesson_id, score, created_at
-                FROM grades WHERE student_id = ${studentId} ORDER BY created_at, id`
-        );
-        return result.rows.map(mapGrade);
-    },
     async averageByStudentId(studentId: string): Promise<number | null> {
         const result = await query<{ average_score: string | null }>(
             sql`SELECT ROUND(AVG(score)::numeric, 2)::text AS average_score
@@ -48,8 +79,34 @@ export const gradeRepository = {
             ? null
             : Number(result.rows[0].average_score);
     },
-    async insert(client: PoolClient, grade: Grade): Promise<Grade | undefined> {
-        const result = await client.query<GradeRow>(
+    async findCreationContext(
+        teacherId: string,
+        studentId: string,
+        lessonId: string
+    ): Promise<GradeCreationContext> {
+        const result = await query<CreationContextRow>(sql`
+            SELECT
+                l.id AS lesson_id,
+                l.group_id AS lesson_group_id,
+                l.subject_id AS lesson_subject_id,
+                l.date AS lesson_date,
+                s.id IS NOT NULL AS subject_exists,
+                ts.teacher_id IS NOT NULL AS teacher_leads_subject,
+                u.id AS student_id,
+                u.name AS student_name,
+                u.role AS student_role,
+                u.group_id AS student_group_id
+            FROM (VALUES (1)) AS request (one)
+            LEFT JOIN lessons l ON l.id = ${lessonId}
+            LEFT JOIN subjects s ON s.id = l.subject_id
+            LEFT JOIN teacher_subjects ts
+                ON ts.subject_id = l.subject_id AND ts.teacher_id = ${teacherId}
+            LEFT JOIN users u ON u.id = ${studentId}
+        `);
+        return mapCreationContext(result.rows[0]);
+    },
+    async insert(grade: Grade): Promise<Grade | undefined> {
+        const result = await queryOnce<GradeRow>(
             sql`INSERT INTO grades (id, student_id, lesson_id, score, created_at)
                 VALUES (${grade.id}, ${grade.studentId}, ${grade.lessonId}, ${grade.score}, ${grade.createdAt})
                 ON CONFLICT (student_id, lesson_id) DO NOTHING

@@ -2,6 +2,7 @@ import { execSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import Fastify from 'fastify';
+import { createGradesModule } from './grades.module.js';
 import gradesRoutes from './routes/grades.routes.js';
 import lessonsRoutes from './routes/lessons.routes.js';
 import { globalErrorHandler } from './middleware/globalErrorHandler.js';
@@ -55,8 +56,9 @@ export function buildApp(opts = {}) {
         return { status: 'ok' };
     });
 
-    app.register(gradesRoutes);
-    app.register(lessonsRoutes);
+    const gradeService = createGradesModule();
+    app.register(gradesRoutes, { gradeService });
+    app.register(lessonsRoutes, { gradeService });
     // якщо б була логіка, то реєструвалися б і інші:
     // app.register(usersRoutes);
     // app.register(groupsRoutes);

@@ -1,4 +1,4 @@
-import type { Grade, GradeView, Lesson, Subject, User } from '../../../src/types/domain.js';
+import type { Grade, GradeView, Lesson, Subject, User } from '../src/types.js';
 
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const NOW = '2026-11-20T10:00:00.000Z';
@@ -7,6 +7,7 @@ export const GROUP_ID = '10000000-0000-4000-8000-000000000001';
 export const OTHER_GROUP_ID = '10000000-0000-4000-8000-000000000002';
 export const SUBJECT_ID = '20000000-0000-4000-8000-000000000001';
 export const LESSON_ID = '30000000-0000-4000-8000-000000000001';
+export const MISSING_ID = '90000000-0000-4000-8000-000000000009';
 
 export const teacher: User = {
     id: '40000000-0000-4000-8000-000000000001',
@@ -20,6 +21,20 @@ export const student: User = {
     name: 'Студент',
     role: 'STUDENT',
     groupId: GROUP_ID,
+};
+
+export const otherTeacher: User = {
+    id: '40000000-0000-4000-8000-000000000002',
+    name: 'Інший вчитель',
+    role: 'TEACHER',
+    groupId: null,
+};
+
+export const otherGroupStudent: User = {
+    id: '50000000-0000-4000-8000-000000000002',
+    name: 'Студент іншої групи',
+    role: 'STUDENT',
+    groupId: OTHER_GROUP_ID,
 };
 
 export const lesson: Lesson = {

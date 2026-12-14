@@ -7,7 +7,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(import.meta.url);
 const vitestBin = path.join(path.dirname(require.resolve('vitest/package.json')), 'vitest.mjs');
 
-const compose = ['compose', '-f', 'docker-compose.test.yml'];
+const compose = ['compose', '-p', 'node3-test', '-f', 'docker-compose.test.yml'];
 const only = process.argv[2];
 const runUnitAndIntegration = only !== 'e2e';
 const runE2e = only !== 'integration';

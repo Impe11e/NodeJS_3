@@ -1,0 +1,42 @@
+name: node3-load
+
+services:
+    db:
+        image: postgres:17
+        environment:
+            POSTGRES_USER: journal
+            POSTGRES_PASSWORD: journal
+            POSTGRES_DB: journal_load
+        ports:
+            - '127.0.0.1::5432'
+        volumes:
+            - db-data:/var/lib/postgresql/data
+        healthcheck:
+            test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U journal -d journal_load']
+            interval: 1s
+            timeout: 3s
+            retries: 60
+
+    app:
+        build:
+            context: .
+            args:
+                GIT_COMMIT_SHA: ${GIT_COMMIT_SHA:-unknown}
+        environment:
+            DATABASE_URL: postgres://journal:journal@db:5432/journal_load
+            PORT: 3000
+        ports:
+            - '127.0.0.1::3000'
+        depends_on:
+            db:
+                condition: service_healthy
+
+    k6:
+        image: grafana/k6:2.4.0
+        profiles: ['k6']
+        volumes:
+            - ./load/k6:/scripts:ro
+            - ./reports/load:/reports
+
+volumes:
+    db-data:
