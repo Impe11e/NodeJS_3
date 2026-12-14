@@ -818,13 +818,19 @@ function stopProfiledApp(name) {
 }
 
 function runExplain(dir) {
-    const output = capture(
-        'docker',
-        [...compose, 'exec', '-T', 'db', 'psql', '-U', 'journal', '-d', 'journal_load'],
-        readFileSync('load/explain-create-grade.sql', 'utf8')
-    );
-    if (output === null) throw new Error('EXPLAIN ANALYZE for createGrade failed');
-    writeFileSync(path.join(dir, 'explain-createGrade.txt'), `${output}\n`);
+    const explains = [
+        ['load/explain-create-grade.sql', 'explain-createGrade.txt'],
+        ['load/explain-reads.sql', 'explain-reads.txt'],
+    ];
+    for (const [script, file] of explains) {
+        const output = capture(
+            'docker',
+            [...compose, 'exec', '-T', 'db', 'psql', '-U', 'journal', '-d', 'journal_load'],
+            readFileSync(script, 'utf8')
+        );
+        if (output === null) throw new Error(`EXPLAIN ANALYZE failed: ${script}`);
+        writeFileSync(path.join(dir, file), `${output}\n`);
+    }
 }
 
 function fixed(value, digits = 2) {
@@ -945,7 +951,8 @@ function writeProfileReport(dir, info, results) {
         '',
         '- `<сценарій>.cpuprofile` - відкривається в Chrome DevTools (Performance → Load profile) або speedscope;',
         "- `<сценарій>.metrics.json` - сирі секундні метрики і всі взяття з'єднань;",
-        '- `explain-createGrade.txt` - EXPLAIN (ANALYZE, BUFFERS) усіх запитів POST /grades.'
+        '- `explain-createGrade.txt` - EXPLAIN (ANALYZE, BUFFERS) усіх запитів POST /grades;',
+        '- `explain-reads.txt` - EXPLAIN (ANALYZE, BUFFERS) головних запитів читань.'
     );
     writeFileSync(path.join(dir, 'profile.md'), `${lines.join('\n')}\n`);
     writeFileSync(
